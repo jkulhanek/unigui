@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>NerfBaselines Viewer</title>
+  <meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+  <link href="./styles.css" rel="stylesheet" />
+  <link href="./third-party/tabler-icons.min.css" rel="stylesheet">
+</head>
+<body>
+
+<main>
+    <div class="viewport"></div>
+    <div class="notifications"></div>
+  </main>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./third-party/three.module.js",
+        "three/addons/": "./third-party/",
+        "webm-muxer": "./third-party/webm-muxer.js",
+        "mp4-muxer": "./third-party/mp4-muxer.js",
+        "client-zip": "./third-party/client-zip.js"
+      }
+    }
+  </script>
+  <script src="./viewer.js" type="module"></script>
+  <script id="setup" type="application/json">{{ data|safe }}</script>
+  <script type="module">
+  import { Viewer } from './viewer.js';
+  async function main () {
+    const data = JSON.parse(document.getElementById('viewer-setup').textContent);
+    const state = data.state;
+    const viewer = new Viewer({
+      state,
+    });
+
+    if (data.renderer)
+      viewer.set_renderer(data.renderer);
+    if (data.dataset)
+      viewer.set_dataset(data.dataset);
+    window.viewer = viewer;
+  }
+  main();
+  </script>
+</body>
+</html>
