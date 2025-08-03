@@ -25,7 +25,7 @@ if __name__ == "__main__":
             label=bind(lambda x: x.text),
             children=[
                 Label(text=bind(lambda x: f'{x.text}: {x.number}, {x.checked}')),
-                Button(label=bind(lambda x: x.text), disabled=False),
+                Button(label=bind(lambda x: x.text), disabled=False, onclick=lambda: print("first clicked!")),
                 CheckBox(checked=True, disabled=False),
                 CheckBox(checked=bind(lambda x: x.checked, True), disabled=False),
             ]
@@ -63,12 +63,12 @@ if __name__ == "__main__":
     ])
 
     model.text = "test passed"
-    # model.onclick = lambda: print("Button clicked!")
-    model.onclick = setter_callback(lambda x: setattr(x, 'text', "Button clicked!"))
+    model.onclick = lambda: print("Button clicked!")
+    # model.onclick = setter_callback(lambda x: setattr(x, 'text', "Button clicked!"))
 
     # with ViserGui(spec, model) as gui:
     # with PyQtGui(spec, model) as gui:
-    with WebGui(spec, model, port=8080) as gui:
+    with WebGui(spec, lambda: model, port=8080) as gui:
         # widget = gui.create_component(spec, model)
         # widget.setWindowTitle("PyQt – Hello App")
         # widget.resize(300, 150)
@@ -79,9 +79,9 @@ if __name__ == "__main__":
         # gui._app.exec()
         for _ in range(100):
             import time
-            time.sleep(1)
+            time.sleep(10)
             model.text = "test passed " + str(_)
-            model.onclick = lambda: print("Button clicked " + str(_))
-            # model.onclick = setter_callback(lambda x: setattr(x, 'text', "Button clicked!"))
+            # model.onclick = lambda: print("Button clicked " + str(_))
+            # model.onclick = setter_callback(lambda x: setattr(x, 'text', "Button clicked passed!"))
             print(model.number)
 

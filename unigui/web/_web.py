@@ -1,4 +1,7 @@
 # TODO: safe thread and process handling
+import traceback
+import html
+import weakref
 import threading
 import time
 import queue
@@ -97,12 +100,6 @@ def _js_bind(binding):
     return getter_str
 
 
-def _js_escape(value):
-    value = value.replace('\\', '\\\\')
-    value = value.replace('"', '\\"')
-    return value
-
-
 def _bind_evaluate(model, binding):
     if isinstance(binding, bind):
         return binding(model)
@@ -143,29 +140,38 @@ def _ast_bind_model(setter_cb):
     return ast.fix_missing_locations(new_lambda)
 
 
-def _make_attrs_string(model, attrs, data_bind_attrs=None):
+def _make_attrs_string(model, map_value, attrs, data_bind_attrs=None):
     out = ""
-    attrs_str = [(key, _bind_evaluate(model, value)) for key, value in attrs.items() if value is not None]
+    attrs_val = [(key, _bind_evaluate(model, value)) for key, value in attrs.items() if value is not None]
     data_bind = _get_data_bind(attrs if data_bind_attrs is None else data_bind_attrs)
     if data_bind:
-        attrs_str.append(("data-bind", data_bind))
+        attrs_val.append(("data-bind", data_bind))
 
-    for key, value in attrs_str:
+    data_init = {}
+    for key, value in attrs_val:
         if value is None:
             continue
-        elif isinstance(value, setter_callback):
-            out += f' {key}="{_js_escape(to_js(_ast_bind_model(value.setter_ast).body))}"'
-        elif isinstance(value, bool):
+        if key == "disabled":
             if value:
                 out += f' {key}'
+        elif isinstance(value, bool):
+            out += f' {key}="{str(value).lower()}"'
+        elif isinstance(value, (int, float, str)):
+            out += f' {key}="{html.escape(str(value))}"'
         else:
-            out += f' {key}="{_js_escape(str(value))}"'
+            # E.g. callbacks, etc.
+            if not isinstance(attrs.get(key), bind):
+                # For bindings the value will be fixed automatically
+                data_init[key] = value
+    if data_init:
+        data_init_str = '{' + ','.join(f'"{k}":{map_value(v)}' for k, v in data_init.items()) + '}'
+        out += f' data-init="{html.escape(data_init_str)}"'
     return out
 
 
-def create_button(gui, model, create_component):
+def create_button(gui, model, create_component, map_value):
     del create_component  # Unused in this function
-    attrs_string = _make_attrs_string(model, {
+    attrs_string = _make_attrs_string(model, map_value, {
         "html": gui.label,
         "disabled": gui.disabled,
         "onclick": gui.onclick,
@@ -173,9 +179,9 @@ def create_button(gui, model, create_component):
     return f"""<button {attrs_string}>{_bind_evaluate(model, gui.label)}</button>"""
 
 
-def create_textbox(gui, model, create_component):
+def create_textbox(gui, model, create_component, map_value):
     del create_component  # Unused in this function
-    attrs_string = _make_attrs_string(model, {
+    attrs_string = _make_attrs_string(model, map_value, {
         "value": gui.text,
         "disabled": gui.disabled,
     })
@@ -183,32 +189,32 @@ def create_textbox(gui, model, create_component):
     html = f"""<input type="text"{attrs_string} />"""
     return html
 
-def create_label(gui, model, create_component):
+def create_label(gui, model, create_component, map_value):
     del create_component  # Unused in this function
-    attrs_string = _make_attrs_string(model, {}, {
+    attrs_string = _make_attrs_string(model, map_value, {}, {
         "html": gui.text,
     })
     return f"""<span{attrs_string}>{_bind_evaluate(model, gui.text)}</span>"""
 
 
-def create_checkbox(gui, model, create_component):
+def create_checkbox(gui, model, create_component, map_value):
     del create_component  # Unused in this function
-    attrs_string = _make_attrs_string(model, {
+    attrs_string = _make_attrs_string(model, map_value, {
         "checked": gui.checked,
         "disabled": gui.disabled,
     })
     html = f"""<input type="checkbox"{attrs_string} />"""
     if gui.label:
-        attrs_string = _make_attrs_string(model, {}, {
+        attrs_string = _make_attrs_string(model, map_value, {}, {
             "html": gui.label,
         })
         html += f" <label{attrs_string}>{_bind_evaluate(model, gui.label)}</label>"
     return html
 
 
-def create_slider(gui, model, create_component):
+def create_slider(gui, model, create_component, map_value):
     del create_component  # Unused in this function
-    attrs_string = _make_attrs_string(model, {
+    attrs_string = _make_attrs_string(model, map_value, {
         "value": gui.value,
         "min": gui.min,
         "max": gui.max,
@@ -218,9 +224,9 @@ def create_slider(gui, model, create_component):
     return html
 
 
-def create_dropdown(gui, model, create_component):
+def create_dropdown(gui, model, create_component, map_value):
     del create_component  # Unused in this function
-    attrs_string = _make_attrs_string(model, {
+    attrs_string = _make_attrs_string(model, map_value, {
         "disabled": gui.disabled,
     }, {
         "options": gui.options,
@@ -234,19 +240,19 @@ def create_dropdown(gui, model, create_component):
     return f"""<select{attrs_string}>{options_html}</select>"""
 
 
-def create_field(gui, model, create_component):
-    attrs_string = _make_attrs_string(model, {}, {
+def create_field(gui, model, create_component, map_value):
+    attrs_string = _make_attrs_string(model, map_value, {}, {
         "html": gui.label,
     })
-    component_html = create_component(gui.input, model)
+    component_html = create_component(gui.input, model, map_value)
     html = f"<label{attrs_string}>{_bind_evaluate(model, gui.label)}</label>{component_html}"
     return html
 
 
-def create_panel(gui, model, create_component):
+def create_panel(gui, model, create_component, map_value):
     html = '<div class="panel">'
     for child in gui.children:
-        component = create_component(child, model)
+        component = create_component(child, model, map_value)
         if not isinstance(child, (components.Panel, components.Group)):
             component = f'<div class="row">{component}</div>'
         html += component
@@ -254,13 +260,13 @@ def create_panel(gui, model, create_component):
     return html
 
 
-def create_group(gui, model, create_component):
-    attrs_string = _make_attrs_string(model, {}, {
+def create_group(gui, model, create_component, map_value):
+    attrs_string = _make_attrs_string(model, map_value, {}, {
         "html": gui.label,
     })
     html = f'<fieldset><legend{attrs_string}>{_bind_evaluate(model, gui.label)}</legend>'
     for child in gui.children:
-        html += f'<div class="row">{create_component(child, model)}</div>'
+        html += f'<div class="row">{create_component(child, model, map_value)}</div>'
     html += '</fieldset>'
     return html
 
@@ -288,13 +294,161 @@ def httpserver_json_errorhandler(fn):
     return wrapper
 
 
+
+def _make_index_html(spec, model, client_id, map_value):
+    _component_handlers = {
+        components.Button: create_button,
+        components.TextBox: create_textbox,
+        components.Label: create_label,
+        components.CheckBox: create_checkbox,
+        components.Slider: create_slider,
+        components.Dropdown: create_dropdown,
+        components.Field: create_field,
+        components.Panel: create_panel,
+        components.Group: create_group
+    }
+
+    def create_component(gui, model, map_value):
+        handler = _component_handlers.get(type(gui))
+        if handler:
+            return handler(gui, model, create_component, map_value)
+        else:
+            raise TypeError(f"Unsupported GUI type {type(gui)}")
+
+    component = create_component(spec, model, map_value)
+    initial_state = "{" + ','.join(
+        f'"{key}":{map_value(value)}' for key, value in model.flatten().items()
+    ) + "}"
+
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>NerfBaselines Viewer</title>
+  <meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+  <link href="./styles.css" rel="stylesheet" />
+  <link href="./third-party/tabler-icons.min.css" rel="stylesheet">
+</head>
+<body>
+<main>
+<div class="viewport"></div>
+<div class="notifications"></div>
+<div class="show-menu-icon" data-action="show_menu" style="display:none" data-visible-if="!menu_visible">
+  <i class="ti ti-menu-2"></i>
+</div>
+<div class="controls" data-visible-if="menu_visible" data-visible-if="menu_visible">""" + component + """
+</div>
+<script>
+// Range input styling
+window.clientId = """ + json.dumps(client_id) + """;
+</script>
+<script src="./gui.js"></script>
+<script>
+window.model.build(""" + initial_state + """);
+</script>
+</main>
+</body>
+</html>"""
+
+
+class ClientPool:
+    def __init__(self, model_factory):
+        self._model_factory = model_factory
+        self._clients = {}
+        self._client_counter = 0
+        self._callbacks = weakref.WeakValueDictionary()
+        # _client_objects holds strong references to prevent GC
+        self._client_objects = {}
+
+    def _map_value(self, client_id, value):
+        del client_id
+        if isinstance(value, setter_callback):
+            vstr = to_js(_ast_bind_model(value.setter_ast))
+        elif callable(value):
+            # TODO: handle callbacks
+            print("registering ", id(value))
+            if id(value) not in self._callbacks:
+                self._callbacks[id(value)] = value
+                def _finalize(id):
+                    print(f'deleting callback {id}')
+                    self._callbacks.pop(id, None)
+                weakref.finalize(value, _finalize, id(value))
+            # Register the object to prevent garbage collection
+            self._client_objects[id(value)] = value
+            vstr = f"new RemoteCall({id(value)})"
+        else:
+            vstr = json.dumps(value, ensure_ascii=False)
+        return vstr
+
+    def _unmap_changes(self, client_id, changes):
+        del client_id
+        return changes
+
+    def new_client(self):
+        client_id = self._client_counter
+        self._client_counter += 1
+        model = self._model_factory()
+        output_queue = multiprocessing.Queue()
+        self._clients[client_id] = {
+            "output_queue": output_queue,
+            "model": model,
+            "callbacks": {},
+        }
+        map_value = partial(self._map_value, client_id)
+        model.onchange(lambda changes: output_queue.put({
+            "type": "update",
+            "changes": ("{"+",".join(
+                f'"{k}":{map_value(v)}' for k, v in changes.items()
+            ) + "}")
+        }))
+        return client_id, model, map_value
+
+    def send_update(self, client_id, changes):
+        if client_id not in self._clients:
+            raise NotFound(f"Client with ID {client_id} not found")
+        client = self._clients[client_id]
+        client["model"].update(self._unmap_changes(client_id, changes))
+
+    def dispatch_call(self, client_id, callback_id, args, return_thread=None):
+        if client_id not in self._clients:
+            raise NotFound(f"Client with ID {client_id} not found")
+        client = self._clients[client_id]
+        try:
+            callback = self._callbacks.get(callback_id)
+            if callback is None:
+                raise NotFound(f"Callback with ID {callback_id} not found")
+            output = {"result": callback(*args), "status": "success"}
+        except Exception as e:
+            logger.exception(f"Error in callback {callback_id} for client {client_id}: {e}", exc_info=True)
+            output = {"error": str(e), "traceback": traceback.format_exc(), "status": "error"}
+        if return_thread is not None:
+            client["output_queue"].put({
+                "type": "call_response",
+                "callback_id": callback_id,
+                "thread": return_thread,
+                **output,
+            })
+
+    def delete_object(self, client_id, object_id):
+        del client_id  # Unused in this function
+        self._client_objects.pop(object_id, None)
+
+    def try_get_update(self, client_id):
+        if client_id not in self._clients:
+            return None
+        client = self._clients[client_id]
+        try:
+            return client["output_queue"].get(timeout=1)
+        except queue.Empty:
+            return None
+
+
+
 class WebRequestHandler(SimpleHTTPRequestHandler):
-    def __init__(self, request, client_address, server_class, index_html, request_queue, output_queue):
+    def __init__(self, request, client_address, server_class, spec, pool):
         self.server_class = server_class
         static_directory = os.path.join(os.path.dirname(__file__), "static")
-        self._index_html = index_html
-        self._request_queue = request_queue
-        self._output_queue = output_queue
+        self._spec = spec
+        self._pool = pool
         super().__init__(request, client_address, server_class, directory=static_directory)
 
     def log_message(self, format, *args):
@@ -313,7 +467,8 @@ class WebRequestHandler(SimpleHTTPRequestHandler):
 
     @httpserver_json_errorhandler
     def _handle_index(self):
-        html = self._index_html
+        client_id, model, map_value = self._pool.new_client()
+        html = _make_index_html(self._spec, model, client_id, map_value)
         content = html.encode("utf-8")
         f = io.BytesIO()
         f.write(content)
@@ -327,45 +482,39 @@ class WebRequestHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         return f
 
-    @httpserver_json_errorhandler
-    def _handle_http_send(self):
-        # Read input json
-        try:
-            content_length = int(self.headers.get("content-length", 0))
-            req_bytes = self.rfile.read(content_length)
-            req = json.loads(req_bytes)
-        except Exception as e:
-            logging.exception(e)
-            raise BadRequest("Invalid JSON request")
-        self._request_queue.put(req)
-        payload = {"status": "ok"}
-        payload = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
     @httpserver_websocket_handler
     def _handle_websocket(self, ws):
-        def _thread():
-            while True:
-                data = self._output_queue.get()
-                if not data or not ws.connected:
-                    break
-                ws.send(json.dumps(data, ensure_ascii=False))
-        threading.Thread(target=_thread, daemon=True).start()
         try:
+            reqdata = ws.receive()
+            req = json.loads(reqdata)
+            client_id = req["client_id"]
+
+            def _thread():
+                while True:
+                    data = self._pool.try_get_update(client_id)
+                    if not ws.connected:
+                        break
+                    if data:
+                        ws.send(json.dumps(data, ensure_ascii=False))
+            threading.Thread(target=_thread, daemon=True).start()
             while True:
                 reqdata = ws.receive()
                 req = json.loads(reqdata)
-                self._request_queue.put(req)
+                if req.get("type") == "update":
+                    self._pool.send_update(client_id, req["changes"])
+                elif req.get("type") == "call":
+                    self._pool.dispatch_call(client_id, req["callback_id"], req["args"], return_thread=req["thread"])
+                elif req.get("type") == "callback":
+                    self._pool.dispatch_call(client_id, req["callback_id"], [])
+                elif req.get("type") == "garbage_collect":
+                    for obj_id in req["deleted_ids"]:
+                        self._pool.delete_object(client_id, obj_id)
+                else:
+                    raise BadRequest(f"Unknown request type: {req.get('type')}")
         except ConnectionClosed:
             pass
         except Exception as e:
             logging.exception(e)
-        self._output_queue.put(None)
-
 
     def _get_query(self):
         query = {}
@@ -422,7 +571,7 @@ class WebRequestHandler(SimpleHTTPRequestHandler):
         return self.send_error(404)
 
 
-def run_simple_http_server(handler, request_queue, host=None, port=None, verbose=False, **kwargs):
+def run_simple_http_server(handler, notification_queue, host=None, port=None):
     if host is None or host == "" or host == "localhost":
         host = ""
     if port is None:
@@ -444,7 +593,7 @@ def run_simple_http_server(handler, request_queue, host=None, port=None, verbose
             else:
                 raise RuntimeError("Could not find a free port")
             port = self.server_address[1]
-            request_queue.put({
+            notification_queue.put({
                 "type": "start",
                 "port": port,
                 "thread_id": 0,
@@ -464,88 +613,15 @@ def run_simple_http_server(handler, request_queue, host=None, port=None, verbose
         logger.exception(e)
 
 
-class ReceivingThread(threading.Thread):
-    def __init__(self, request_queue, model, disable_model_change_condition):
-        super().__init__()
-        self.request_queue = request_queue
-        self.model = model
-        self.daemon = True
-        self._disable_model_change = disable_model_change_condition
-
-    def _map_changes(self, changes):
-        return changes
-
-    def run(self):
-        try:
-            while True:
-                try:
-                    message = self.request_queue.get(timeout=1)
-                    msg_type = message.get("type")
-                    if msg_type == "end":
-                        break
-                    elif msg_type == "update":
-                        changes = message.get("changes", {})
-                        if changes:
-                            mapped_changes = self._map_changes(changes)
-                            try:
-                                self._disable_model_change[0] = True
-                                self.model.update(mapped_changes)
-                            finally:
-                                self._disable_model_change[0] = False
-                except queue.Empty:
-                    continue
-        except Exception as e:
-            logger.exception("Error in ConnectorThread: %s", e)
-            self.output_queue.put({
-                "type": "error",
-                "error": str(e),
-                "exception": e
-            })
-
-
 class WebGui:
-    _component_handlers = {
-        components.Button: create_button,
-        components.TextBox: create_textbox,
-        components.Label: create_label,
-        components.CheckBox: create_checkbox,
-        components.Slider: create_slider,
-        components.Dropdown: create_dropdown,
-        components.Field: create_field,
-        components.Panel: create_panel,
-        components.Group: create_group
-    }
-
-    @classmethod
-    def _validate_all_components_handled(cls):
-        for component in components.__all__:
-            Component = getattr(components, component)
-            if Component is components.Component:
-                continue
-            if Component not in cls._component_handlers:
-                raise ValueError(f"Component {component} is not handled by the renderer.")
-
-    def _map_changes(self, changes):
-        out = {}
-        for key, value in changes.items():
-            if isinstance(value, setter_callback):
-                out[key] = _ast_bind_model(value.setter_ast)
-            elif callable(value):
-                # TODO: handle callbacks
-                out[key] = None
-            else:
-                out[key] = value
-        return out
-
     def __init__(self, 
                  spec, 
-                 model,
+                 model_factory,
                  host: str = "localhost",
                  port: Optional[int] = None):
 
         self._spec = spec
-        self._model = model
-        self._static_html = self._make_webpage(self.create_component(spec, model), self._map_changes(model.flatten()))
+        self._model_factory = model_factory
 
         self._port = port
 
@@ -555,77 +631,6 @@ class WebGui:
         self._host = host
 
         self._disable_model_change = [False]
-        model.onchange(self._on_model_change)
-
-    def _on_model_change(self, changes):
-        if self._process is None or not self._process.is_alive():
-            return
-        if self._request_queue is None or self._output_queue is None:
-            return
-        if self._disable_model_change[0]:
-            return
-        changes = self._map_changes(changes)
-        if not changes:
-            return
-        self._output_queue.put({
-            "type": "update",
-            "changes": changes,
-        })
-
-    def _make_webpage(self, component, initial_state):
-        parts = []
-        for k, v in initial_state.items():
-            if isinstance(v, ast.Lambda):
-                vstr = to_js(v)
-            else:
-                vstr = json.dumps(v, ensure_ascii=False)
-            parts.append(f'"{k}": {vstr}')
-        initial_state_js = "{" + ','.join(parts) + "}"
-        return """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <title>NerfBaselines Viewer</title>
-  <meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
-  <link href="./styles.css" rel="stylesheet" />
-  <link href="./third-party/tabler-icons.min.css" rel="stylesheet">
-</head>
-<body>
-<main>
-<div class="viewport"></div>
-<div class="notifications"></div>
-<div class="show-menu-icon" data-action="show_menu" style="display:none" data-visible-if="!menu_visible">
-  <i class="ti ti-menu-2"></i>
-</div>
-<div class="controls" data-visible-if="menu_visible" data-visible-if="menu_visible">""" + component + """
-</div>
-<script>
-// Range input styling
-const rangeInputs = document.querySelectorAll('input[type="range"]')
-function handleInputChange(e) {
-  const { min, max, value } = e.target;
-  let percentage = (1*max > 1*min) ? ((1*value - 1*min) * 100 / (1*max - 1*min)) : 0;
-  e.target.style.backgroundSize = percentage + '% 100%'
-}
-rangeInputs.forEach(input => {
-  input.addEventListener('input', handleInputChange);
-  handleInputChange({target: input});
-});
-</script>
-<script src="./gui.js"></script>
-<script>
-window.model.build(""" + initial_state_js + """);
-</script>
-</main>
-</body>
-</html>"""
-
-    @classmethod
-    def create_component(cls, gui, model):
-        handler = cls._component_handlers.get(type(gui))
-        if handler:
-            return handler(gui, model, cls.create_component)
-        else:
-            raise TypeError(f"Unsupported GUI type {type(gui)}")
 
     @property
     def port(self):
@@ -633,19 +638,13 @@ window.model.build(""" + initial_state_js + """);
 
     def _run_backend(self):
         orig_port = self._port
-        self._request_queue = multiprocessing.Queue()
-        self._output_queue = multiprocessing.Queue()
-        self._messaging_thread = ReceivingThread(
-            request_queue=self._request_queue,
-            model=self._model,
-            disable_model_change_condition=self._disable_model_change,
-        )
-        self._process = multiprocessing.Process(target=run_simple_http_server, args=(
+        notification_queue = multiprocessing.Queue()
+        pool = ClientPool(self._model_factory)
+        self._process = threading.Thread(target=run_simple_http_server, args=(
             partial(WebRequestHandler, 
-                    index_html=self._static_html,
-                    request_queue=self._request_queue,
-                    output_queue=self._output_queue),
-            self._request_queue,
+                    pool=pool,
+                    spec=self._spec),
+            notification_queue,
         ), kwargs=dict(
             host=self._host,
             port=self._port,
@@ -655,7 +654,7 @@ window.model.build(""" + initial_state_js + """);
         # Wait for the viewer to start
         while self._process.is_alive():
             try:
-                message = self._request_queue.get(timeout=1)
+                message = notification_queue.get(timeout=1)
                 msg_type = message.get("type")
                 if msg_type != "start":
                     logger.error(f"Unexpected message: {message}")
@@ -668,10 +667,6 @@ window.model.build(""" + initial_state_js + """);
         if self._process is None or not self._process.is_alive():
             raise RuntimeError("Viewer backend process failed to start")
 
-        self._messaging_thread.start()
-        if not self._messaging_thread.is_alive():
-            raise RuntimeError("Messaging thread failed to start")
-
         if orig_port != self._port and orig_port is not None and orig_port > 0:
             logger.warning(f"Port {orig_port} is already in use, using port {self._port} instead")
         # Log the viewer url
@@ -683,15 +678,7 @@ window.model.build(""" + initial_state_js + """);
         return f"{self._host}:{self._port}"
 
     def close(self):
-        # Empty request queue
-        if self._request_queue is not None:
-            while not self._request_queue.empty(): self._request_queue.get()
-            self._request_queue = None
-
         # Signal output queues to stop
-        if self._output_queue is not None:
-            self._output_queue.put({ "type": "end" })
-            self._output_queue = None
         if self._process is not None:
             _start = time.time()
             while self._process.is_alive():
