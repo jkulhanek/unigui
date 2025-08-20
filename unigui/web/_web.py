@@ -1,4 +1,5 @@
 # TODO: safe thread and process handling
+import base64
 import traceback
 import html
 import weakref
@@ -14,6 +15,7 @@ import socket
 import errno
 import logging
 from functools import partial
+from PIL import Image
 import io
 from typing import cast, Any, Optional
 from http.server import SimpleHTTPRequestHandler
@@ -26,6 +28,33 @@ from .._viewmodel import bind, setter_callback
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 _JS_MODEL_NAME = "window.model"
+
+
+def _render_matplotlib_figure_wrapper(fn):
+    import matplotlib
+    from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
+    figure = None
+    def inner(size):
+        nonlocal figure
+        w, h = size
+        dpi = 100
+        with matplotlib.rc_context():
+            figure = fn(figure)
+            canvas = FigureCanvas(figure)
+            canvas.figure.set_size_inches(w / dpi, h / dpi, forward=True)
+            canvas.figure.set_dpi(dpi)
+            canvas.draw()
+            # Return a bitmap object that can be used in the GUI
+            with io.BytesIO() as output:
+                canvas.figure.savefig(output, format="png", dpi=dpi,
+                                      facecolor=canvas.figure.get_facecolor())
+                bitmap_b64 = base64.b64encode(output.getvalue()).decode("utf-8")
+            return f'"data:image/png;base64,{bitmap_b64}"'
+    return inner
+
+_wrappers = {
+    "render_matplotlib_figure": _render_matplotlib_figure_wrapper,
+}
 
 
 class NotFound(Exception):
@@ -82,6 +111,26 @@ def to_js(node, names=()):
             else:
                 raise TypeError(f"Unsupported string part: {ast.dump(value)}")
         return '+'.join(parts)
+    elif isinstance(node, ast.Compare):
+        if len(node.ops) != 1 or len(node.comparators) != 1:
+            raise NotImplementedError("Only single comparisons are supported")
+        left = to_js(node.left, names)
+        op = node.ops[0]
+        right = to_js(node.comparators[0], names)
+        if isinstance(op, ast.Eq):
+            return f'{left}=={right}'
+        elif isinstance(op, ast.NotEq):
+            return f'{left}!={right}'
+        elif isinstance(op, ast.Lt):
+            return f'{left}<{right}'
+        elif isinstance(op, ast.LtE):
+            return f'{left}<={right}'
+        elif isinstance(op, ast.Gt):
+            return f'{left}>{right}'
+        elif isinstance(op, ast.GtE):
+            return f'{left}>={right}'
+        else:
+            raise TypeError(f"Unsupported comparison operator: {ast.dump(op)}")
     elif isinstance(node, ast.Attribute):
         value = to_js(node.value, names)
         return f'{value}.{node.attr}'
@@ -147,13 +196,25 @@ def _make_attrs_string(model, map_value, attrs, data_bind_attrs=None):
     if data_bind:
         attrs_val.append(("data-bind", data_bind))
 
+    def add_class(class_name):
+        # Try find class attribute and append to it
+        for i, (key, value) in enumerate(attrs_val):
+            if key == "class":
+                attrs_val[i] = (key, f"{value} {class_name}")
+                return
+        # If not found, add a new class attribute
+        attrs_val.append(("class", class_name))
+
     data_init = {}
     for key, value in attrs_val:
         if value is None:
             continue
-        if key == "disabled":
+        if key == "disabled" or key == "checked":
             if value:
                 out += f' {key}'
+        elif key == "visible":
+            if not value:
+                add_class("hidden")
         elif isinstance(value, bool):
             out += f' {key}="{str(value).lower()}"'
         elif isinstance(value, (int, float, str)):
@@ -175,8 +236,22 @@ def create_button(gui, model, create_component, map_value):
         "html": gui.label,
         "disabled": gui.disabled,
         "onclick": gui.onclick,
+        "visible": gui.visible,
     })
     return f"""<button {attrs_string}>{_bind_evaluate(model, gui.label)}</button>"""
+
+
+def create_colorpicker(gui, model, create_component, map_value):
+    del create_component  # Unused in this function
+    attrs_string = _make_attrs_string(model, map_value, {
+        "type": "color",
+        "value": gui.value,
+        "disabled": gui.disabled,
+        "visible": gui.visible,
+    })
+    # Add attribute bindings
+    html = f"""<div class="input-wrapper"><input{attrs_string}/></div>"""
+    return html
 
 
 def create_textbox(gui, model, create_component, map_value):
@@ -184,15 +259,19 @@ def create_textbox(gui, model, create_component, map_value):
     attrs_string = _make_attrs_string(model, map_value, {
         "value": gui.text,
         "disabled": gui.disabled,
+        "visible": gui.visible,
     })
     # Add attribute bindings
-    html = f"""<input type="text"{attrs_string} />"""
+    html = f"""<div class="input-wrapper"><input type="text"{attrs_string} /></div>"""
     return html
 
 def create_label(gui, model, create_component, map_value):
     del create_component  # Unused in this function
-    attrs_string = _make_attrs_string(model, map_value, {}, {
+    attrs_string = _make_attrs_string(model, map_value, {
+        "visible": gui.visible,
+    }, {
         "html": gui.text,
+        "visible": gui.visible,
     })
     return f"""<span{attrs_string}>{_bind_evaluate(model, gui.text)}</span>"""
 
@@ -208,7 +287,8 @@ def create_checkbox(gui, model, create_component, map_value):
         attrs_string = _make_attrs_string(model, map_value, {}, {
             "html": gui.label,
         })
-        html += f" <label{attrs_string}>{_bind_evaluate(model, gui.label)}</label>"
+        html += f' <label{attrs_string}>{_bind_evaluate(model, gui.label)}</label>'
+    html = f'<div class="checkbox"{_make_attrs_string(model, map_value, {"visible": gui.visible})}>{html}</div>'
     return html
 
 
@@ -219,8 +299,9 @@ def create_slider(gui, model, create_component, map_value):
         "min": gui.min,
         "max": gui.max,
         "disabled": gui.disabled,
+        "visible": gui.visible,
     })
-    html = f"""<input type="range"{attrs_string} />"""
+    html = f"""<div class="input-wrapper"><input type="range"{attrs_string} /></div>"""
     return html
 
 
@@ -231,31 +312,60 @@ def create_dropdown(gui, model, create_component, map_value):
     }, {
         "options": gui.options,
         "value": gui.value,
+        "visible": gui.visible,
     })
     options = _bind_evaluate(model, gui.options)
     value = _bind_evaluate(model, gui.value)
     options_html = ''.join(
         f'<option value="{opt}" {"selected" if opt == value else ""}>{opt}</option>' for opt in options
     )
-    return f"""<select{attrs_string}>{options_html}</select>"""
+    return f"""<div class="input-wrapper"><select{attrs_string}>{options_html}</select></div>"""
 
 
 def create_field(gui, model, create_component, map_value):
-    attrs_string = _make_attrs_string(model, map_value, {}, {
+    label_attrs_string = _make_attrs_string(model, map_value, {}, {
         "html": gui.label,
     })
+    attrs_string = _make_attrs_string(model, map_value, {
+        "visible": gui.visible,
+        "class": "field",
+    })
     component_html = create_component(gui.input, model, map_value)
-    html = f"<label{attrs_string}>{_bind_evaluate(model, gui.label)}</label>{component_html}"
+    html = f'<div{attrs_string}><label{label_attrs_string}>{_bind_evaluate(model, gui.label)}</label>{component_html}</div>'
     return html
 
 
-def create_panel(gui, model, create_component, map_value):
-    html = '<div class="panel">'
+def create_control_panel(gui, model, create_component, map_value, attrs=None):
+    attrs = attrs or {"class": "controls v-stack"}
+    html = f'<div {_make_attrs_string(model, map_value, attrs)}>'
     for child in gui.children:
         component = create_component(child, model, map_value)
-        if not isinstance(child, (components.Panel, components.Group)):
-            component = f'<div class="row">{component}</div>'
         html += component
+    html += '</div>'
+    return html
+
+
+def create_vertical_stack(gui, model, create_component, map_value):
+    html = f'<div class="v-stack">'
+    for child in gui.children:
+        component = create_component(child, model, map_value)
+        html += component
+    html += '</div>'
+    return html
+
+
+def create_horizontal_stack(gui, model, create_component, map_value):
+    sizes = gui.sizes
+    if not sizes:
+        # Create default sizes
+        fixed = [isinstance(x, (components.ControlPanel, components.Tabs)) for x in gui.children]
+        if all(fixed):
+            sizes = ['1fr'] * len(gui.children)
+        else:
+            sizes = ['45ch' if x else '1fr' for x in fixed]
+    html = f'<div class="h-stack" style="grid-template-columns: {" ".join(sizes)}">'
+    for child in gui.children:
+        html += create_component(child, model, map_value)
     html += '</div>'
     return html
 
@@ -264,10 +374,66 @@ def create_group(gui, model, create_component, map_value):
     attrs_string = _make_attrs_string(model, map_value, {}, {
         "html": gui.label,
     })
-    html = f'<fieldset><legend{attrs_string}>{_bind_evaluate(model, gui.label)}</legend>'
+    html = f'<div class="fieldset"><legend{attrs_string}>{_bind_evaluate(model, gui.label)}</legend><div class="controls">'
     for child in gui.children:
-        html += f'<div class="row">{create_component(child, model, map_value)}</div>'
-    html += '</fieldset>'
+        html += create_component(child, model, map_value)
+    html += '</div></div>'
+    return html
+
+
+def create_image(gui, model, create_component, map_value):
+    attrs_string = _make_attrs_string(model, map_value, {
+        "src": gui.bitmap,
+        "size": gui.size if gui.size else None,
+        "style": "object-fit: cover;width: 100%",
+    })
+    return f'<img class="image"{attrs_string}/>'
+
+
+def create_matplotlib_figure(gui, model, create_component, map_value):
+    attrs_string = _make_attrs_string(model, map_value, {
+        "render": gui.render,
+        "style": "object-fit:fill;width: 100%",
+    })
+    return f'<img class="image"{attrs_string}/>'
+
+
+def create_tabs(gui, model, create_component, map_value):
+    html = '<div class="tabs">'
+    for i, tab in enumerate(gui.children):
+        data_bind_str = None
+        if isinstance(gui.selected, bind):
+            checked_binding = gui.selected.map(lambda x, _i=i: x == _i)
+            checked_getter_str = to_js(checked_binding.getter_ast)
+            data_bind_str = '{checked:('+checked_getter_str+')'
+            if gui.selected.twoway:
+                setter_str = to_js(gui.selected.setter_ast)
+                data_bind_str += ',value:{set:('+setter_str+')}'
+            data_bind_str += '}'
+        else:
+            checked_binding = gui.selected == i
+        attrs_str = _make_attrs_string(model, map_value, {
+            "type": "radio",
+            "name": f"tabs-{id(gui)}",
+            "value": f"{i}",
+            "id": f"tab-{id(gui)}-{i}",
+            "checked": checked_binding,
+            "data-bind": data_bind_str,
+        }, {})
+        html += f'<input {attrs_str} />'
+    html += '<span class="tabs-header">'
+    for i, tab in enumerate(gui.children):
+        attrs_str = _make_attrs_string(model, map_value, {
+            "html": tab.label,
+        })
+        html += f'<label for="tab-{id(gui)}-{i}" class="tab-label"{attrs_str}>{_bind_evaluate(model, tab.label)}</label>'
+    html += '</span>'
+    for i, tab in enumerate(gui.children):
+        html += '<div class="tab controls">'
+        for child in tab.children:
+            html += create_component(child, model, map_value)
+        html += '</div>'
+    html += '</div>'
     return html
 
 
@@ -294,18 +460,62 @@ def httpserver_json_errorhandler(fn):
     return wrapper
 
 
+def _make_async_throttled_dispatcher():
+    lock = threading.Lock()
+    condition = threading.Condition(lock)
+    task_id = 0
+    request = None
+
+    def call(fn, *args, **kwargs):
+        nonlocal task_id, request
+        with lock:
+            task_id += 1
+            request = fn, args, kwargs
+            condition.notify_all()
+
+    def worker():
+        current_task = next_task = task_id
+        fn = args = kwargs = None
+        while True:
+            should_wait = False
+            while current_task == next_task:
+                with lock:
+                    if should_wait:
+                        condition.wait()
+                    next_task = task_id
+                    if request:
+                        fn, args, kwargs = request
+                should_wait = False
+            current_task = next_task
+
+            # We can now run the function
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                logging.exception("Error in throttled dispatcher worker thread")
+    
+    call.worker_thread = threading.Thread(target=worker, daemon=True)
+    call.worker_thread.start()
+    return call
+
 
 def _make_index_html(spec, model, client_id, map_value):
     _component_handlers = {
         components.Button: create_button,
         components.TextBox: create_textbox,
+        components.ColorPicker: create_colorpicker,
         components.Label: create_label,
         components.CheckBox: create_checkbox,
         components.Slider: create_slider,
         components.Dropdown: create_dropdown,
         components.Field: create_field,
-        components.Panel: create_panel,
-        components.Group: create_group
+        components.ControlPanel: create_control_panel,
+        components.Group: create_group,
+        components.VerticalStack: create_vertical_stack,
+        components.HorizontalStack: create_horizontal_stack,
+        components.Image: create_image,
+        components.MatplotlibFigure: create_matplotlib_figure,
+        components.Tabs: create_tabs,
     }
 
     def create_component(gui, model, map_value):
@@ -330,20 +540,18 @@ def _make_index_html(spec, model, client_id, map_value):
 </head>
 <body>
 <main>
-<div class="viewport"></div>
 <div class="notifications"></div>
 <div class="show-menu-icon" data-action="show_menu" style="display:none" data-visible-if="!menu_visible">
   <i class="ti ti-menu-2"></i>
 </div>
-<div class="controls" data-visible-if="menu_visible" data-visible-if="menu_visible">""" + component + """
-</div>
+""" + component + """
 <script>
 // Range input styling
 window.clientId = """ + json.dumps(client_id) + """;
 </script>
 <script src="./gui.js"></script>
 <script>
-window.model.build(""" + initial_state + """);
+window.gui.start({ initialChanges: """ + initial_state + """ });
 </script>
 </main>
 </body>
@@ -365,7 +573,6 @@ class ClientPool:
             vstr = to_js(_ast_bind_model(value.setter_ast))
         elif callable(value):
             # TODO: handle callbacks
-            print("registering ", id(value))
             if id(value) not in self._callbacks:
                 self._callbacks[id(value)] = value
                 def _finalize(id):
@@ -375,6 +582,14 @@ class ClientPool:
             # Register the object to prevent garbage collection
             self._client_objects[id(value)] = value
             vstr = f"new RemoteCall({id(value)})"
+        elif isinstance(value, components.Bitmap):
+            size = value.get_size()
+            bitmap = value.get_bitmap_rgba_uint8().tobytes()
+            with Image.frombytes("RGBA", size, bitmap) as img:
+                with io.BytesIO() as output:
+                    img.save(output, format="PNG")
+                    bitmap_b64 = base64.b64encode(output.getvalue()).decode("utf-8")
+            vstr = f'"data:image/png;base64,{bitmap_b64}"'
         else:
             vstr = json.dumps(value, ensure_ascii=False)
         return vstr
@@ -392,6 +607,8 @@ class ClientPool:
             "output_queue": output_queue,
             "model": model,
             "callbacks": {},
+            "throttled_dispatcher": _make_async_throttled_dispatcher(),
+            "throttled_changes": {},
         }
         map_value = partial(self._map_value, client_id)
         model.onchange(lambda changes: output_queue.put({
@@ -406,9 +623,18 @@ class ClientPool:
         if client_id not in self._clients:
             raise NotFound(f"Client with ID {client_id} not found")
         client = self._clients[client_id]
-        client["model"].update(self._unmap_changes(client_id, changes))
+        client["throttled_changes"].update(changes)
+        def _update():
+            if not client["throttled_changes"]:
+                return
+            # Send the changes to the model
+            # We need to extract the changes atomically
+            client["throttled_changes"], _changes,  = {}, client["throttled_changes"]
+            changes_to_send = self._unmap_changes(client_id, _changes)
+            client["model"].update(changes_to_send)
+        client["throttled_dispatcher"](_update)
 
-    def dispatch_call(self, client_id, callback_id, args, return_thread=None):
+    def dispatch_call(self, client_id, callback_id, args, return_thread=None, wrapper=None):
         if client_id not in self._clients:
             raise NotFound(f"Client with ID {client_id} not found")
         client = self._clients[client_id]
@@ -416,6 +642,8 @@ class ClientPool:
             callback = self._callbacks.get(callback_id)
             if callback is None:
                 raise NotFound(f"Callback with ID {callback_id} not found")
+            if wrapper is not None:
+                callback = _wrappers.get(wrapper)(callback)
             output = {"result": callback(*args), "status": "success"}
         except Exception as e:
             logger.exception(f"Error in callback {callback_id} for client {client_id}: {e}", exc_info=True)
@@ -503,7 +731,7 @@ class WebRequestHandler(SimpleHTTPRequestHandler):
                 if req.get("type") == "update":
                     self._pool.send_update(client_id, req["changes"])
                 elif req.get("type") == "call":
-                    self._pool.dispatch_call(client_id, req["callback_id"], req["args"], return_thread=req["thread"])
+                    self._pool.dispatch_call(client_id, req["callback_id"], req["args"], return_thread=req["thread"], wrapper=req.get("wrapper"))
                 elif req.get("type") == "callback":
                     self._pool.dispatch_call(client_id, req["callback_id"], [])
                 elif req.get("type") == "garbage_collect":
@@ -670,7 +898,15 @@ class WebGui:
         if orig_port != self._port and orig_port is not None and orig_port > 0:
             logger.warning(f"Port {orig_port} is already in use, using port {self._port} instead")
         # Log the viewer url
+        # Test is we can build a webpage
+        self._test_client()
+
         logger.info(f"Viewer running at http://{self._get_hostname()}/")
+
+    def _test_client(self):
+        cp = ClientPool(self._model_factory)
+        client_id, model, map_value = cp.new_client()
+        _make_index_html(self._spec, model, client_id, map_value)
 
     def _get_hostname(self):
         if ":" in self._host:

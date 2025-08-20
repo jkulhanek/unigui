@@ -46,13 +46,14 @@ const model = {
     });
   },
 };
-window.model = model;
 
-function setValue(gui, element, key, value) {
+function setValue(gui, element, key, value, model) {
   if (key === "value") {
     element.value = value;
   } else if (key === "disabled") {
     element.disabled = value;
+  } else if (key === "checked") {
+    element.checked = value;
   } else if (key === "html") {
     element.innerHTML = value;
   } else if (key === "options") {
@@ -63,6 +64,8 @@ function setValue(gui, element, key, value) {
       opt.textContent = option;
       element.appendChild(opt);
     });
+  } else if (key === "visible") {
+    element.classList.toggle("hidden", !value);
   } else if (key.startsWith("on")) {
     // If the value is a RemoteCall, make it remote dispatch
     if (value instanceof RemoteCall) {
@@ -73,25 +76,43 @@ function setValue(gui, element, key, value) {
     } else {
       element[key] = value;
     }
+  } else if (key === "render") {
+    const state = element._renderState || {};
+    element._renderState = state;
+
+    async function render() {
+      try {
+        const bbox = element.getBoundingClientRect();
+        var bitmap = await gui.remoteCall(value.callback_id, [[bbox.width, bbox.height]], {}, "render_matplotlib_figure");
+        bitmap = eval(`(${bitmap})`);
+        element.setAttribute("src", bitmap);
+        while (state.renderRequested) {
+          state.renderRequested = false;
+          await render();
+        }
+      } finally {
+        state.renderTask = null;
+      }
+    }
+    if (!element._renderInitialized) {
+      const ro = new ResizeObserver(() => {
+        if (state.renderTask && !state.renderTask.done) {
+          state.renderRequested = true;
+        } else {
+          state.renderTask = render();
+        }
+      });
+      ro.observe(element, { box: 'border-box' });
+    }
+    if (state.renderTask && !state.renderTask.done) {
+      state.renderRequested = true;
+    } else {
+      state.renderTask = render();
+    }
   } else {
     element.setAttribute(key, value);
   }
   element.dispatchEvent(new Event("modelchange"));
-}
-
-function setupObserver(element, key, cb) {
-  if (key === 'value') {
-    element.addEventListener("changing", (event) => {
-      cb(event.target.value);
-    });
-    element.addEventListener("input", (event) => {
-      cb(event.target.value);
-    });
-  } else if (key === 'checked') {
-    element.addEventListener("change", (event) => {
-      cb(event.target.checked);
-    });
-  }
 }
 
 class RemoteCall {
@@ -112,12 +133,41 @@ class Gui {
     });
   }
 
-  async remoteCall(callback_id, ...args) {
+  async remoteCall(callback_id, args, kwargs, wrapper) {
     return await this.connector.call({
       callback_id: callback_id,
       type: "call",
       args: args,
+      kwargs: kwargs,
+      wrapper: wrapper,
     });
+  }
+
+  setupObserver(element, key, cb) {
+    if (key === 'value') {
+      element.addEventListener("changing", (event) => {
+        cb(event.target.value);
+      });
+      element.addEventListener("input", (event) => {
+        cb(event.target.value);
+      });
+    } else if (key === 'size') {
+      var oldbb = {width: -1, height: -1};
+      const ro = new ResizeObserver((entries) => {
+        for (const e of entries) {
+          const { inlineSize: width, blockSize: height } = e.borderBoxSize[0];
+          if (width !== oldbb.width || height !== oldbb.height) {
+            oldbb = { width, height };
+            cb([Math.round(width), Math.round(height)]);
+          } 
+        }
+      });
+      ro.observe(element, { box: 'border-box' });
+    } else if (key === 'checked') {
+      element.addEventListener("change", (event) => {
+        cb(event.target.checked);
+      });
+    }
   }
 
   attachDOM(root) {
@@ -129,19 +179,22 @@ class Gui {
       var binding = eval(`(${binding_str})`);
       var oldValues = {};
       for (var key in binding) {
-        if (!binding[key].get) {
+        if (!binding[key].get && !binding[key].set) {
           binding[key] = {get: binding[key]};
         }
-        oldValues[key] = binding[key].get(model);
+        if (binding[key].get) {
+          oldValues[key] = binding[key].get(model);
+        }
         if (binding[key].set) {
-          setupObserver(element, key, (value) => binding[key].set(model, value));
+          this.setupObserver(element, key, (value) => binding[key].set(model, value));
         }
       }
       model.onchange(() => {
         for (var key in binding) {
+          if (!binding[key].get) continue;
           var newValue = binding[key].get(model);
           if (newValue !== oldValues[key]) {
-            setValue(gui, element, key, newValue);
+            setValue(gui, element, key, newValue, model);
             oldValues[key] = newValue;
           }
         }
@@ -154,9 +207,20 @@ class Gui {
       var init = eval(`(${init_str})`);
       for (var key in init) {
         const newValue = init[key];
-        setValue(gui, element, key, newValue);
+        setValue(gui, element, key, newValue, model);
       }
     });
+  }
+
+  start({ initialChanges=null }) {
+    this.attachDOM();
+    
+    if (initialChanges !== null) {
+      // Apply initial changes to the model
+      model.build(initialChanges);
+    }
+
+    this.connector.start(model);
   }
 }
 
@@ -220,9 +284,9 @@ class WebSocketConnector {
 
   async run(model) {
     this._trackGC(model);
-    await this._ensureSocket();
     model.onchange(async (changes) => {
       if (this._disableOnChange) return;
+      await this._ensureSocket();
       this.send({
         type: "update",
         changes: changes,
@@ -346,5 +410,5 @@ class WebSocketConnector {
 
 const connector = new WebSocketConnector({ url: "/websocket", clientId: window.clientId });
 const gui = new Gui({ connector });
-gui.attachDOM();
-connector.start(model);
+window.gui = gui;
+gui.model = model;

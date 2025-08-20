@@ -1,4 +1,6 @@
 import dataclasses
+from typing import ImmutableMapping, Tuple
+import types
 
 
 @dataclasses.dataclass(eq=True, frozen=True)
@@ -25,6 +27,12 @@ class Button(Element):
     def serialize(self):
         out = super().serialize()
         return out
+
+
+@dataclasses.dataclass(eq=True, frozen=True)
+class Stack(Element):
+    components: Tuple[Element, ...] = ()
+    vertical: bool = True
 
 
 class Renderer:
