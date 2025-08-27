@@ -1,4 +1,6 @@
 # TODO: safe thread and process handling
+import struct
+import contextlib
 import base64
 import traceback
 import html
@@ -23,6 +25,7 @@ from http.server import ThreadingHTTPServer
 from .._websocket import httpserver_websocket_handler, ConnectionClosed
 from .. import _components as components
 from .._viewmodel import bind, setter_callback
+from .._utils import make_sync_throttled_dispatcher
 
 
 logger = logging.getLogger(__name__)
@@ -30,26 +33,67 @@ logger.setLevel(logging.INFO)
 _JS_MODEL_NAME = "window.model"
 
 
-def _render_matplotlib_figure_wrapper(fn):
-    import matplotlib
-    from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
-    figure = None
+@contextlib.contextmanager
+def profile():
+    ## import time
+    ## start_time = time.time()
+    ## import cProfile, pstats, io as _io
+    ## pr = cProfile.Profile(); pr.enable()
+    ## yield
+    ## pr.disable()
+    ## print("Matplotlib figure rendered in", time.time() - start_time, "seconds")
+    ## s=_io.StringIO(); p=pstats.Stats(pr, stream=s).sort_stats("cumtime")
+    ## p.print_stats(25); print(s.getvalue())
+    t0_wall = time.perf_counter()
+    t0_cpu  = time.thread_time()          # per-thread CPU since Python 3.7
+
+    yield
+
+    dt_wall = time.perf_counter() - t0_wall
+    dt_cpu  = time.thread_time()  - t0_cpu
+    dt_wait = dt_wall - dt_cpu
+    print("Wall time:", dt_wall, "CPU time:", dt_cpu, "Wait time:", dt_wait)
+
+
+def _render_matplotlib_figure_wrapper(fn, cache):
     def inner(size):
-        nonlocal figure
+        import matplotlib
+        from matplotlib.backends import backend_agg
+        import matplotlib.figure
         w, h = size
         dpi = 100
+        figure = cache.get(_render_matplotlib_figure_wrapper)
         with matplotlib.rc_context():
+            if figure is not None: figure.clear()
             figure = fn(figure)
-            canvas = FigureCanvas(figure)
+            cache[_render_matplotlib_figure_wrapper] = figure
+
+            canvas = backend_agg.FigureCanvasAgg(figure)
             canvas.figure.set_size_inches(w / dpi, h / dpi, forward=True)
             canvas.figure.set_dpi(dpi)
             canvas.draw()
+
             # Return a bitmap object that can be used in the GUI
-            with io.BytesIO() as output:
-                canvas.figure.savefig(output, format="png", dpi=dpi,
-                                      facecolor=canvas.figure.get_facecolor())
-                bitmap_b64 = base64.b64encode(output.getvalue()).decode("utf-8")
-            return f'"data:image/png;base64,{bitmap_b64}"'
+            format = "png"
+            output = io.BytesIO()
+            canvas.figure.savefig(output, format=format, dpi=dpi,
+                                  facecolor=canvas.figure.get_facecolor())
+                # bitmap_b64 = base64.b64encode(output.getvalue()).decode("utf-8")
+            output.name = f"figure.{format}"
+            output.seek(0)
+            if format == "png":
+                mimetype = "image/png"
+            elif format == "svg":
+                mimetype = "image/svg+xml"
+            elif format == "jpg" or format == "jpeg":
+                mimetype = "image/jpeg"
+            else:
+                mimetype = "application/octet-stream"
+            return {
+                "mime": mimetype,
+                "data": output,
+            }
+            # return f'"data:{mimetype};base64,{bitmap_b64}"'
     return inner
 
 _wrappers = {
@@ -460,45 +504,6 @@ def httpserver_json_errorhandler(fn):
     return wrapper
 
 
-def _make_async_throttled_dispatcher():
-    lock = threading.Lock()
-    condition = threading.Condition(lock)
-    task_id = 0
-    request = None
-
-    def call(fn, *args, **kwargs):
-        nonlocal task_id, request
-        with lock:
-            task_id += 1
-            request = fn, args, kwargs
-            condition.notify_all()
-
-    def worker():
-        current_task = next_task = task_id
-        fn = args = kwargs = None
-        while True:
-            should_wait = False
-            while current_task == next_task:
-                with lock:
-                    if should_wait:
-                        condition.wait()
-                    next_task = task_id
-                    if request:
-                        fn, args, kwargs = request
-                should_wait = False
-            current_task = next_task
-
-            # We can now run the function
-            try:
-                fn(*args, **kwargs)
-            except Exception:
-                logging.exception("Error in throttled dispatcher worker thread")
-    
-    call.worker_thread = threading.Thread(target=worker, daemon=True)
-    call.worker_thread.start()
-    return call
-
-
 def _make_index_html(spec, model, client_id, map_value):
     _component_handlers = {
         components.Button: create_button,
@@ -558,17 +563,32 @@ window.gui.start({ initialChanges: """ + initial_state + """ });
 </html>"""
 
 
-class ClientPool:
-    def __init__(self, model_factory):
-        self._model_factory = model_factory
-        self._clients = {}
-        self._client_counter = 0
+class LocalRequestHandler:
+    def __init__(self, client_id, spec, model, output_queue=None):
+        self._client_id = client_id
+        self._spec = spec
+        self._model = model
         self._callbacks = weakref.WeakValueDictionary()
         # _client_objects holds strong references to prevent GC
         self._client_objects = {}
 
-    def _map_value(self, client_id, value):
-        del client_id
+        self._throttled_changes = {}
+        self._throttled_dispatcher = make_sync_throttled_dispatcher()
+
+        self._output_queue = output_queue
+        self._wrapper_cache = {}
+        model.onchange(lambda changes: self._output_queue.put({
+            "type": "update",
+            "changes": ("{"+",".join(
+                f'"{k}":{self._map_value(v)}' for k, v in changes.items()
+            ) + "}")
+        }))
+
+    @property
+    def output_queue(self):
+        return self._output_queue
+
+    def _map_value(self, value):
         if isinstance(value, setter_callback):
             vstr = to_js(_ast_bind_model(value.setter_ast))
         elif callable(value):
@@ -576,7 +596,6 @@ class ClientPool:
             if id(value) not in self._callbacks:
                 self._callbacks[id(value)] = value
                 def _finalize(id):
-                    print(f'deleting callback {id}')
                     self._callbacks.pop(id, None)
                 weakref.finalize(value, _finalize, id(value))
             # Register the object to prevent garbage collection
@@ -594,89 +613,149 @@ class ClientPool:
             vstr = json.dumps(value, ensure_ascii=False)
         return vstr
 
-    def _unmap_changes(self, client_id, changes):
-        del client_id
+    def _unmap_changes(self, changes):
         return changes
 
-    def new_client(self):
-        client_id = self._client_counter
-        self._client_counter += 1
-        model = self._model_factory()
-        output_queue = multiprocessing.Queue()
-        self._clients[client_id] = {
-            "output_queue": output_queue,
-            "model": model,
-            "callbacks": {},
-            "throttled_dispatcher": _make_async_throttled_dispatcher(),
-            "throttled_changes": {},
-        }
-        map_value = partial(self._map_value, client_id)
-        model.onchange(lambda changes: output_queue.put({
-            "type": "update",
-            "changes": ("{"+",".join(
-                f'"{k}":{map_value(v)}' for k, v in changes.items()
-            ) + "}")
-        }))
-        return client_id, model, map_value
-
-    def send_update(self, client_id, changes):
-        if client_id not in self._clients:
-            raise NotFound(f"Client with ID {client_id} not found")
-        client = self._clients[client_id]
-        client["throttled_changes"].update(changes)
+    def send_update(self, changes):
+        self._throttled_changes.update(changes)
         def _update():
-            if not client["throttled_changes"]:
+            if not self._throttled_changes:
                 return
             # Send the changes to the model
             # We need to extract the changes atomically
-            client["throttled_changes"], _changes,  = {}, client["throttled_changes"]
-            changes_to_send = self._unmap_changes(client_id, _changes)
-            client["model"].update(changes_to_send)
-        client["throttled_dispatcher"](_update)
+            self._throttled_changes, _changes,  = {}, self._throttled_changes
+            changes_to_send = self._unmap_changes(_changes)
+            self._model.update(changes_to_send)
+        self._throttled_dispatcher(_update)
 
-    def dispatch_call(self, client_id, callback_id, args, return_thread=None, wrapper=None):
-        if client_id not in self._clients:
-            raise NotFound(f"Client with ID {client_id} not found")
-        client = self._clients[client_id]
+    def dispatch_call(self, callback_id, args, return_thread=None, wrapper=None):
         try:
             callback = self._callbacks.get(callback_id)
             if callback is None:
                 raise NotFound(f"Callback with ID {callback_id} not found")
             if wrapper is not None:
-                callback = _wrappers.get(wrapper)(callback)
+                callback = _wrappers.get(wrapper)(callback, self._wrapper_cache)
             output = {"result": callback(*args), "status": "success"}
         except Exception as e:
-            logger.exception(f"Error in callback {callback_id} for client {client_id}: {e}", exc_info=True)
+            logger.exception(f"Error in callback {callback_id} for client {self._client_id}: {e}", exc_info=True)
             output = {"error": str(e), "traceback": traceback.format_exc(), "status": "error"}
         if return_thread is not None:
-            client["output_queue"].put({
+            self._output_queue.put({
                 "type": "call_response",
                 "callback_id": callback_id,
                 "thread": return_thread,
                 **output,
             })
 
-    def delete_object(self, client_id, object_id):
-        del client_id  # Unused in this function
+    def delete_object(self, object_id):
         self._client_objects.pop(object_id, None)
 
-    def try_get_update(self, client_id):
-        if client_id not in self._clients:
-            return None
-        client = self._clients[client_id]
-        try:
-            return client["output_queue"].get(timeout=1)
-        except queue.Empty:
-            return None
+    def get_initial_html(self):
+        html = _make_index_html(self._spec, self._model, self._client_id, self._map_value)
+        return html
 
+    def process(self, req):
+        req_type = req.get("type")
+        to_delete = req.get("deleted_ids")
+        try:
+            if req_type == "update":
+                self.send_update(req["changes"])
+            elif req_type == "call":
+                self.dispatch_call(req["callback_id"], req["args"], return_thread=req["thread"], wrapper=req.get("wrapper"))
+            elif req_type == "callback":
+                self.dispatch_call(req["callback_id"], [])
+            else:
+                raise ValueError(f"Unknown request type: {req_type}")
+        finally:
+            if to_delete:
+                for obj_id in to_delete:
+                    self.delete_object(obj_id)
+
+
+class LocalRequestHandlerThread(threading.Thread):
+    def __init__(self, spec, model_factory, input_queue, output_queue):
+        super().__init__()
+        self._handlers = {}
+        self._client_counter = 0
+        self._lock = threading.Lock()
+        self._spec = spec
+        self._model_factory = model_factory
+        self._input_queue = input_queue
+        self._output_queue = output_queue
+
+    def process(self, req):
+        req_type = req.get("type")
+        if req_type == "new_client":
+            output_queue = req.get("output_queue")
+            with self._lock:
+                client_id = self._client_counter
+                self._client_counter += 1
+            model = self._model_factory()
+            handler = LocalRequestHandler(client_id, self._spec, model, output_queue)
+            self._handlers[client_id] = handler
+            html = handler.get_initial_html()
+            output_queue.put((html,))
+            return
+        elif req_type == "get_client":
+            try:
+                tmp_queue = req.get("output_queue")
+                client_id = req.get("client_id")
+                handler = self._handlers.get(client_id)
+                if client_id is None or handler is None:
+                    raise NotFound(f"Client with ID {client_id} not found")
+                tmp_queue.put((handler.output_queue, None))
+            except Exception as e:
+                logging.exception(e)
+                tmp_queue.put((None, e))
+            return
+        client_id = req.get("client_id")
+        if client_id is None:
+            raise BadRequest("Missing client_id in request")
+        if client_id not in self._handlers:
+            raise NotFound(f"Client with ID {client_id} not found")
+        handler = self._handlers[client_id]
+        handler.process(req)
+
+    def run(self):
+        while True:
+            try:
+                req = self._input_queue.get(timeout=1)
+                if req is None:
+                    break  # Exit signal
+                self.process(req)
+            except queue.Empty:
+                continue
+            except Exception as e:
+                logging.exception(e)
+
+
+class CustomJSONEncoder(json.JSONEncoder):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._buffers = None
+
+    def default(self, obj):
+        if isinstance(obj, io.IOBase):
+            self._buffers.append(obj)
+            return {
+                "__buffer__": len(self._buffers) - 1,
+            }
+        return super().default(obj)
+
+    def encode(self, o):
+        # Override to ensure that non-ASCII characters are not escaped
+        self._buffers = []
+        json_out = super().encode(o)
+        return json_out, self._buffers
 
 
 class WebRequestHandler(SimpleHTTPRequestHandler):
-    def __init__(self, request, client_address, server_class, spec, pool):
+    def __init__(self, request, client_address, server_class, input_queue, output_queue, manager):
         self.server_class = server_class
         static_directory = os.path.join(os.path.dirname(__file__), "static")
-        self._spec = spec
-        self._pool = pool
+        self._input_queue = input_queue
+        self._output_queue = output_queue
+        self._manager = manager
         super().__init__(request, client_address, server_class, directory=static_directory)
 
     def log_message(self, format, *args):
@@ -695,8 +774,12 @@ class WebRequestHandler(SimpleHTTPRequestHandler):
 
     @httpserver_json_errorhandler
     def _handle_index(self):
-        client_id, model, map_value = self._pool.new_client()
-        html = _make_index_html(self._spec, model, client_id, map_value)
+        output_queue = self._manager.Queue()
+        self._input_queue.put({
+            "type": "new_client",
+            "output_queue": output_queue,
+        })
+        html, = output_queue.get()
         content = html.encode("utf-8")
         f = io.BytesIO()
         f.write(content)
@@ -716,29 +799,43 @@ class WebRequestHandler(SimpleHTTPRequestHandler):
             reqdata = ws.receive()
             req = json.loads(reqdata)
             client_id = req["client_id"]
+            temp_queue = self._manager.Queue()
+            self._input_queue.put({
+                "type": "get_client",
+                "output_queue": temp_queue,
+                "client_id": client_id,
+            })
+            output_queue, error = temp_queue.get()
+            if error is not None:
+                raise error
+            del temp_queue
 
             def _thread():
                 while True:
-                    data = self._pool.try_get_update(client_id)
+                    data = None
+                    try:
+                        data = output_queue.get(timeout=1)
+                    except queue.Empty:
+                        pass
                     if not ws.connected:
                         break
                     if data:
-                        ws.send(json.dumps(data, ensure_ascii=False))
+                        data, buffers = json.dumps(data, ensure_ascii=False, cls=CustomJSONEncoder)
+                        if buffers:
+                            header = struct.pack("!I"+"I"*(len(buffers)+1), len(buffers)+1, len(data), *(len(b.getbuffer()) for b in buffers)) 
+                            ws.send(
+                                header + data.encode("utf-8") + b''.join(b.read() for b in buffers)
+                            )
+                        else:
+                            ws.send(data)
             threading.Thread(target=_thread, daemon=True).start()
             while True:
                 reqdata = ws.receive()
                 req = json.loads(reqdata)
-                if req.get("type") == "update":
-                    self._pool.send_update(client_id, req["changes"])
-                elif req.get("type") == "call":
-                    self._pool.dispatch_call(client_id, req["callback_id"], req["args"], return_thread=req["thread"], wrapper=req.get("wrapper"))
-                elif req.get("type") == "callback":
-                    self._pool.dispatch_call(client_id, req["callback_id"], [])
-                elif req.get("type") == "garbage_collect":
-                    for obj_id in req["deleted_ids"]:
-                        self._pool.delete_object(client_id, obj_id)
-                else:
-                    raise BadRequest(f"Unknown request type: {req.get('type')}")
+                self._input_queue.put({
+                    "client_id": client_id,
+                    **req,
+                })
         except ConnectionClosed:
             pass
         except Exception as e:
@@ -799,7 +896,7 @@ class WebRequestHandler(SimpleHTTPRequestHandler):
         return self.send_error(404)
 
 
-def run_simple_http_server(handler, notification_queue, host=None, port=None):
+def run_http_server(handler, notification_queue, host=None, port=None):
     if host is None or host == "" or host == "localhost":
         host = ""
     if port is None:
@@ -855,7 +952,7 @@ class WebGui:
 
         # Prepare information
         self._process = None
-        self._server_fn = run_simple_http_server
+        self._server_fn = run_http_server
         self._host = host
 
         self._disable_model_change = [False]
@@ -867,11 +964,21 @@ class WebGui:
     def _run_backend(self):
         orig_port = self._port
         notification_queue = multiprocessing.Queue()
-        pool = ClientPool(self._model_factory)
-        self._process = threading.Thread(target=run_simple_http_server, args=(
+        self._manager = multiprocessing.Manager().__enter__()
+        input_queue = self._manager.Queue()
+        output_queue = self._manager.Queue()
+        self._local_thread = LocalRequestHandlerThread(
+            self._spec,
+            self._model_factory,
+            input_queue,
+            output_queue
+        )
+        self._local_thread.start()
+        self._process = threading.Thread(target=self._server_fn, args=(
             partial(WebRequestHandler, 
-                    pool=pool,
-                    spec=self._spec),
+                    input_queue=input_queue,
+                    output_queue=output_queue,
+                    manager=self._manager),
             notification_queue,
         ), kwargs=dict(
             host=self._host,
@@ -899,14 +1006,8 @@ class WebGui:
             logger.warning(f"Port {orig_port} is already in use, using port {self._port} instead")
         # Log the viewer url
         # Test is we can build a webpage
-        self._test_client()
-
+        # TODO: ...
         logger.info(f"Viewer running at http://{self._get_hostname()}/")
-
-    def _test_client(self):
-        cp = ClientPool(self._model_factory)
-        client_id, model, map_value = cp.new_client()
-        _make_index_html(self._spec, model, client_id, map_value)
 
     def _get_hostname(self):
         if ":" in self._host:
@@ -932,3 +1033,5 @@ class WebGui:
     def __exit__(self, exc_type, exc_value, traceback):
         del exc_type, exc_value, traceback
         self.close()
+
+

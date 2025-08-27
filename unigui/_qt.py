@@ -1,3 +1,5 @@
+import gc
+gc.disable()
 # TODO: safe thread and process handling
 import threading
 import dill
@@ -14,6 +16,7 @@ from ._viewmodel import bind, ViewModel
 from ._utils import make_async_throttled_dispatcher
 
 
+
 def _bind_evaluate(model, binding):
     if isinstance(binding, bind):
         return binding(model)
@@ -21,40 +24,41 @@ def _bind_evaluate(model, binding):
 
 
 def _matplotlib_render_figure_wrapper(callback):
-    canvas_cache = {}
-    figure = None
-
     def fn(input, *args, **kwargs):
-        nonlocal figure
-        id, bbox, device_pixel_ratio, size_inches = input
+        global worker
+        id, bbox, size_inches, dpi, rebuild = input
         left, top, bottom, right = bbox
         import matplotlib
         from matplotlib.transforms import Bbox
-        from matplotlib.backends.backend_agg import FigureCanvasAgg
-        canvas = canvas_cache.get(id)
-        if canvas is None:
-            canvas = FigureCanvasAgg()
-            canvas._set_device_pixel_ratio(device_pixel_ratio)
-            dpi = canvas.figure.dpi
-            canvas_cache[id] = canvas
-
+        import matplotlib.backends.backend_agg as backend_agg
+        figure = _matplotlib_render_figure_wrapper.figure_cache.get(id)
+        canvas = figure.canvas if figure is not None else None
         # Draw the figure using the callback
         with matplotlib.rc_context():
-            if figure is not None: figure.clear()
-            figure = callback(figure, *args, **kwargs)
-            figure.set_canvas(canvas)
-            canvas.figure = figure
-            # Set correct canvas size
-            canvas.figure.set_size_inches(*size_inches, forward=False)
-            canvas.figure.set_dpi(dpi)
-            canvas.draw()
-            # create a buffer using the image bounding box
-            bbox = Bbox([[left, bottom], [right, top]])
-            mv = memoryview(canvas.copy_from_bbox(bbox))
-            return (mv.tobytes(), mv.format, mv.shape)
+            if figure is None or rebuild:
+                if figure is not None: figure.clear()
+                figure = callback(figure, *args, **kwargs)
+            _matplotlib_render_figure_wrapper.figure_cache[id] = figure
+
+        if canvas is None:
+            canvas = backend_agg.FigureCanvasAgg(figure)
+
+        figure.set_canvas(canvas)
+        canvas.figure = figure
+
+        # Set correct canvas size
+        canvas.figure.set_dpi(dpi)
+        canvas.figure.set_size_inches(*size_inches, forward=True)
+        canvas.draw()
+        # create a buffer using the image bounding box
+        bbox = Bbox([[left, bottom], [right, top]])
+        mv = memoryview(canvas.copy_from_bbox(bbox))
+        out = (mv.tobytes(), mv.format, mv.shape)
+        return out
     return fn
 
 
+_matplotlib_render_figure_wrapper.figure_cache = {}
 _wrappers = {
     "matplotlib_render_figure": _matplotlib_render_figure_wrapper,
 }
@@ -109,8 +113,8 @@ def create_button(gui, model, create_component):
 
 def create_textbox(gui, model, create_component):
     del create_component  # Unused in this function
-    widget = QLineEdit(_bind_evaluate(model, gui.text))
-    _bind_onchange(model, gui.text, lambda _, v: widget.setText(v))
+    widget = QLineEdit(str(_bind_evaluate(model, gui.text)))
+    _bind_onchange(model, gui.text, lambda _, v: widget.setText(str(v)))
     widget.setEnabled(not _bind_evaluate(model, gui.disabled))
     _bind_onchange(model, gui.disabled, lambda _, v: widget.setEnabled(not v))
     # Bind back the value
@@ -197,22 +201,18 @@ def create_colorpicker(gui, model, create_component):
 
 def create_label(gui, model, create_component):
     del create_component  # Unused in this function
-    widget = QLabel(_bind_evaluate(model, gui.text))
-    widget.setVisible(bool(_bind_evaluate(model, gui.visible)))
-    _bind_onchange(model, gui.visible, lambda _, v: widget.setVisible(v))
-    _bind_onchange(model, gui.text, lambda _, v: widget.setText(v))
+    widget = QLabel()
+    _bind_value_and_onchange(model, gui.visible, lambda v: widget.setVisible(bool(v)))
+    _bind_value_and_onchange(model, gui.text, lambda v: widget.setText(str(v)))
     return widget
 
 
 def create_checkbox(gui, model, create_component):
     del create_component  # Unused in this function
     widget = QCheckBox()
-    widget.setText(_bind_evaluate(model, gui.label))
-    widget.setChecked(_bind_evaluate(model, gui.checked))
-    widget.setEnabled(not _bind_evaluate(model, gui.disabled))
-    _bind_onchange(model, gui.label, lambda _, v: widget.setText(v))
-    _bind_onchange(model, gui.checked, lambda _, v: widget.setChecked(v))
-    _bind_onchange(model, gui.disabled, lambda _, v: widget.setEnabled(not v))
+    _bind_value_and_onchange(model, gui.label, lambda v: widget.setText(str(v)))
+    _bind_value_and_onchange(model, gui.checked, lambda v: widget.setChecked(bool(v)))
+    _bind_value_and_onchange(model, gui.disabled, lambda v: widget.setEnabled(not v))
     if isinstance(gui.checked, bind) and gui.checked.twoway:
         # Bind back the value
         widget.toggled.connect(lambda checked: gui.checked(model, checked))
@@ -222,14 +222,10 @@ def create_checkbox(gui, model, create_component):
 def create_slider(gui, model, create_component):
     del create_component  # Unused in this function
     widget = QSlider(Qt.Horizontal)
-    widget.setMinimum(_bind_evaluate(model, gui.min))
-    widget.setMaximum(_bind_evaluate(model, gui.max))
-    widget.setValue(_bind_evaluate(model, gui.value))
-    widget.setEnabled(not _bind_evaluate(model, gui.disabled))
-    _bind_onchange(model, gui.min, lambda _, v: widget.setMinimum(v))
-    _bind_onchange(model, gui.max, lambda _, v: widget.setMaximum(v))
-    _bind_onchange(model, gui.value, lambda _, v: widget.setValue(v))
-    _bind_onchange(model, gui.disabled, lambda _, v: widget.setEnabled(not v))
+    _bind_value_and_onchange(model, gui.min, lambda v: widget.setMinimum(int(v)))
+    _bind_value_and_onchange(model, gui.max, lambda v: widget.setMaximum(int(v)))
+    _bind_value_and_onchange(model, gui.value, lambda v: widget.setValue(int(v)))
+    _bind_value_and_onchange(model, gui.disabled, lambda v: widget.setEnabled(not v))
     if isinstance(gui.value, bind) and gui.value.twoway:
         # Bind back the value
         widget.valueChanged.connect(lambda value: gui.value(model, value))
@@ -349,83 +345,116 @@ def create_horizontal_stack(gui: components.HorizontalStack, model, create_compo
 
 def create_matplotlib_figure(gui: components.MatplotlibFigure, model, create_component):
     del create_component
-    from matplotlib.backends.backend_qtagg import FigureCanvas
-    from matplotlib.figure import Figure
+    # from matplotlib.backends.backend_qtagg import FigureCanvas
+    # from matplotlib.figure import Figure
 
-    fig = Figure()
-    class Canvas(FigureCanvas):
+    rebuild_figure = True
+
+    class Canvas(QLabel):
         def paintEvent(self, event):
-            self._draw_idle()
-            if not hasattr(self, 'renderer'): return
+            nonlocal rebuild_figure
             painter = QtGui.QPainter(self)
             try:
                 rect = event.rect()
-                width = rect.width() * self.device_pixel_ratio
-                height = rect.height() * self.device_pixel_ratio
-                left, top = self.mouseEventCoords(rect.topLeft())
+                device_pixel_ratio = self.devicePixelRatioF() or 1.0
+                width = rect.width() * device_pixel_ratio
+                height = rect.height() * device_pixel_ratio
+
+                left = rect.left() * device_pixel_ratio
+                top = rect.top() * device_pixel_ratio + height
                 bottom = top - height
                 right = left + width
-
                 bbox = (left, top, bottom, right)
                 painter.eraseRect(rect)  # clear the widget canvas
 
                 callback = _bind_evaluate(model, gui.render)
                 if callback is not None:
-                    w = self.size().width() * self.device_pixel_ratio
-                    h = self.size().height() * self.device_pixel_ratio
-                    dpival = self.figure.dpi
-                    winch = w / dpival
-                    hinch = h / dpival
+                    w = self.size().width() * device_pixel_ratio
+                    h = self.size().height() * device_pixel_ratio
+                    dpi = 100 * device_pixel_ratio
+                    winch = w / dpi
+                    hinch = h / dpi
                     size_inches = (winch, hinch)
-                    result = callback.dispatch(((id(self), bbox, self.device_pixel_ratio, size_inches),), {}, wrapper="matplotlib_render_figure")
-                    if result is not None:
-                        data, format, shape = result
-                        mv = memoryview(data).cast(format=format, shape=shape)
-                        qimage = QtGui.QImage(mv, shape[1], shape[0], QtGui.QImage.Format.Format_RGBA8888)
-                        qimage.setDevicePixelRatio(self.device_pixel_ratio)
-                        # set origin using original QT coordinates
-                        origin = QtCore.QPoint(rect.left(), rect.top())
-                        painter.drawImage(origin, qimage)
-                self._draw_rect_callback(painter)
+
+                    result = callback.dispatch(((id(self), bbox, size_inches, dpi, rebuild_figure),), {}, wrapper="matplotlib_render_figure")
+
+                    rebuild_figure = False
+                    data, format, shape = result
+                    mv = memoryview(data).cast(format=format, shape=shape)
+                    qimage = QtGui.QImage(mv, shape[1], shape[0], QtGui.QImage.Format.Format_RGBA8888)
+                    qimage.setDevicePixelRatio(device_pixel_ratio)
+                    # set origin using original QT coordinates
+                    origin = QtCore.QPoint(rect.left(), rect.top())
+                    painter.drawImage(origin, qimage)
             finally:
                 painter.end()
 
-    _bind_value_and_onchange(model, gui.render, lambda v: fig.canvas.draw_idle() if v else None)
-    return Canvas(fig)
+    canvas = Canvas()
+
+    def onchange(v):
+        nonlocal rebuild_figure
+        if v:
+            rebuild_figure = True
+        # Repaint the widget
+        canvas.update()
+
+    _bind_value_and_onchange(model, gui.render, onchange)
+    return canvas
 
 
 def create_image(gui: components.Image, model, create_component):
     def _get_pixmap(bitmap: components.Bitmap):
         w, h = bitmap.get_size()
         mv = bitmap.get_bitmap_rgba_uint8()
-        img = QImage(mv, w, h, w*4, QImage.Format_RGBA8888)
+        img = QImage(mv, w, h, w * 4, QImage.Format_RGBA8888)
+        # keep underlying buffer alive
         img._keepalive = (mv, bitmap)
         return QPixmap.fromImage(img)
 
     class QViewport(QLabel):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._resize_timer = QtCore.QTimer(self)
+            self._resize_timer.setSingleShot(True)
+            self._resize_timer.timeout.connect(self._emit_size)
+            self._pending_size = None
+            # Reduce flicker by avoiding background clears between paints
+            self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+
         def resizeEvent(self, event):
-            size = self.size()
-            if isinstance(gui.size, bind) and gui.size.twoway:
-                gui.size(model, (size.width(), size.height()))
+            # Debounce resize notifications to avoid thrashing the model
+            self._pending_size = (self.width(), self.height())
+            # small delay groups rapid resizes (dragging window)
+            self._resize_timer.start(16)  # ~60 FPS cadence
             super().resizeEvent(event)
+
+        def _emit_size(self):
+            if isinstance(gui.size, bind) and gui.size.twoway and self._pending_size:
+                gui.size(model, self._pending_size)
 
         def sizeHint(self): return QtCore.QSize(0, 0)
         def minimumSizeHint(self): return QtCore.QSize(0, 0)
 
     widget = QViewport()
-    pixmap = QPixmap()
+    widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+    widget.setAlignment(Qt.AlignCenter)
+
+    # initial pixmap
     bitmap = _bind_evaluate(model, gui.bitmap)
     pixmap = _get_pixmap(bitmap)
     widget.setPixmap(pixmap)
-    widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-    widget.setAlignment(Qt.AlignCenter)
+
     def update_bitmap(model, new_bitmap):
-        del model
-        nonlocal pixmap
+        # only update if content actually changed
         new_pixmap = _get_pixmap(new_bitmap)
-        pixmap.swap(new_pixmap)
-        widget.setPixmap(pixmap)
-        widget.adjustSize()
+        old = widget.pixmap()
+        if old is None or old.cacheKey() != new_pixmap.cacheKey():
+            # Avoid intermediate clears
+            widget.setUpdatesEnabled(False)
+            widget.setPixmap(new_pixmap)
+            widget.setUpdatesEnabled(True)
+            widget.update()
+
     _bind_onchange(model, gui.bitmap, update_bitmap)
     return widget
 
@@ -552,8 +581,51 @@ class PyQtGuiMain:
         app.exec()
 
 
+class QueueSingleItemMultiplexer(threading.Thread):
+    def __init__(self, queue):
+        super().__init__()
+        self.queue = queue
+        self._condition_variables = {}
+        self._results = {}
+        self._lock = threading.Lock()
+
+    def run(self):
+        while True:
+            try:
+                queue_id, result = self.queue.get(timeout=1)
+                if queue_id is None:
+                    break  # Exit signal
+                with self._lock:
+                    if queue_id in self._condition_variables:
+                        condition = self._condition_variables.pop(queue_id)
+                        self._results[queue_id] = result
+                        with condition:
+                            condition.notify_all()
+                    else:
+                        # If no listener is registered, store the result
+                        self._results[queue_id] = result
+            except multiprocessing.queues.Empty:
+                continue
+
+    def get(self, queue_id):
+        with self._lock:
+            if queue_id in self._results:
+                return self._results.pop(queue_id)
+            assert queue_id not in self._condition_variables, "A listener is already registered for this queue_id"
+            self._condition_variables[queue_id] = condition = threading.Condition()
+        with condition:
+            while queue_id not in self._results:
+                condition.wait()
+            result = self._results.pop(queue_id)
+        # No need to lock it here
+        self._condition_variables.pop(queue_id, None)
+        return result
+
+
 class CallbackProxy:
     registry = {}
+    thread_counter = 0
+    thread_counter_lock = threading.Lock()
 
     def __eq__(self, other):
         if isinstance(other, CallbackProxy):
@@ -563,21 +635,20 @@ class CallbackProxy:
     def __hash__(self):
         return hash(self.callback_id)
 
-    def __init__(self, callback, queue=None):
+    def __init__(self, callback, queue=None, multiplexer=None):
+        self.multiplexer = multiplexer
         self.queue = queue
         self.callback_id = id(callback)
         self.registry[self.callback_id] = callback
 
     def dispatch(self, args, kwargs, *, wrapper=None):
-        recv_end, send_end = multiprocessing.Pipe(duplex=False)
-        try:
-            self.queue.put(("call", self.callback_id, args, kwargs, send_end, wrapper))
-            result, error = recv_end.recv()
-            if error:
-                raise RuntimeError(error)
-        finally:
-            send_end.close()
-            recv_end.close()
+        with self.thread_counter_lock:
+            self.thread_counter += 1
+            thread = self.thread_counter
+        self.queue.put(("call", self.callback_id, args, kwargs, thread, wrapper))
+        result, error = self.multiplexer.get(thread)
+        if error:
+            raise RuntimeError(error)
         return result
 
     def __call__(self, *args, **kwargs):
@@ -642,7 +713,7 @@ class PyQtGui(PyQtGuiMain):
             self._disable_changes = None
 
     @classmethod
-    def _update_model_remote(cls, model, out_queue, changes):
+    def _update_model_remote(cls, model, reply_multiplexer, out_queue, changes):
         # Update the model with the received message
         deleted_callbacks = set()
         added_callbacks = set()
@@ -650,6 +721,7 @@ class PyQtGui(PyQtGuiMain):
             if isinstance(v, CallbackProxy):
                 # If the value is a callback, we need to add it to the registry
                 v.queue = out_queue
+                v.multiplexer = reply_multiplexer
                 added_callbacks.add(v.callback_id)
         old_state = model.update(changes)
         for v in old_state.values():
@@ -666,7 +738,10 @@ class PyQtGui(PyQtGuiMain):
         out_queue.put(("delete", None, (changes, None), {}))
 
     @classmethod
-    def _run_app(cls, args, in_queue, out_queue):
+    def _run_app(cls, args, in_queue, out_queue, reply_queue):
+        reply_multiplexer = QueueSingleItemMultiplexer(reply_queue)
+        reply_multiplexer.start()
+
         def on_model_change(*args):
             if on_model_change_disabled:
                 return
@@ -677,7 +752,7 @@ class PyQtGui(PyQtGuiMain):
             nonlocal on_model_change_disabled
             try:
                 on_model_change_disabled = True
-                cls._update_model_remote(model, out_queue, *args)
+                cls._update_model_remote(model, reply_multiplexer, out_queue, *args)
             finally:
                 on_model_change_disabled = False
 
@@ -688,6 +763,7 @@ class PyQtGui(PyQtGuiMain):
             if isinstance(v, CallbackProxy):
                 # If the value is a callback, we need to create a proxy
                 v.queue = out_queue
+                v.multiplexer = reply_multiplexer
         model.update(initial_state)
         model.onchange(on_model_change)
         app = QApplication(sys.argv)
@@ -700,7 +776,7 @@ class PyQtGui(PyQtGuiMain):
         app.exec()
 
     def _run_callback_thread_local(self):
-        async_dispatcher = make_async_throttled_dispatcher()
+        dispatcher = make_async_throttled_dispatcher()
         current_changes = {}
         while True:
             try:
@@ -723,9 +799,9 @@ class PyQtGui(PyQtGuiMain):
                             if not current_changes: return
                             current_changes, _changes = {}, current_changes
                             self._update_model_local(_changes)
-                        async_dispatcher(_update)
+                        dispatcher(_update)
                 elif call_type == "call":
-                    id, args, kwargs, send_end, wrapper = rest
+                    id, args, kwargs, thread, wrapper = rest
                     proxy = CallbackProxy.registry.get(id)
                     try:
                         if not proxy:
@@ -734,11 +810,9 @@ class PyQtGui(PyQtGuiMain):
                             wrapper = _wrappers[wrapper]
                             proxy = wrapper(proxy)
                         result = proxy(*args, **kwargs)
-                        send_end.send((result, None))
+                        self._reply_queue.put((thread, (result, None)))
                     except Exception as e:
-                        send_end.send((None, Exception(f"Error in callback {id}: {e}")))
-                    finally:
-                        send_end.close()
+                        self._reply_queue.put((thread, (None, Exception(f"Error in callback {id}: {e}"))))
                 else:
                     raise ValueError(f"Unknown message type: {call_type}")
             except multiprocessing.queues.Empty:
@@ -749,9 +823,10 @@ class PyQtGui(PyQtGuiMain):
             raise RuntimeError("GUI is already initialized.")
         self._in_queue = multiprocessing.Queue()
         self._out_queue = multiprocessing.Queue()
+        self._reply_queue = multiprocessing.Queue()
         args = (self._spec, _replace_calls_with_proxies(self._model.flatten()))
         args = dill.dumps(args)
-        self._process = multiprocessing.Process(target=self._run_app, args=(args, self._in_queue, self._out_queue))
+        self._process = multiprocessing.Process(target=self._run_app, args=(args, self._in_queue, self._out_queue, self._reply_queue))
         self._callback_thread = threading.Thread(target=self._run_callback_thread_local, daemon=True)
         self._callback_thread.start()
         self._process.start()
@@ -766,12 +841,13 @@ class PyQtGui(PyQtGuiMain):
             self._in_queue.put(None)
         if self._out_queue is not None:
             self._out_queue.put(None)
+        if self._reply_queue is not None:
+            self._reply_queue.put((None, None))
         self._process.join(timeout=1)
         if self._process.is_alive():
             self._process.terminate()
         self._process = None
         if self._thread is not None:
-            self._thread.quit()
             self._thread.wait()
         self._in_queue = None
         self._out_queue = None

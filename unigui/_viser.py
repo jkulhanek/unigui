@@ -4,6 +4,7 @@ import viser
 import numpy as np
 
 from ._viewmodel import bind
+from ._utils import make_sync_throttled_dispatcher
 from . import _components as components
 
 
@@ -51,47 +52,6 @@ def _get_field_visible_binding(gui_visible, field_gui):
     bind.map((gui_visible, field_gui.visible), lambda v1, v2: v1 and v2)
 
 
-def _sync_render_callback():
-    lock = threading.Lock()
-    next_condition = threading.Condition(lock)
-    is_running = False
-    will_run_index = 0
-
-    def call(fn, *args, **kwargs):
-        nonlocal is_running, will_run_index
-        # If is_running is False, we can call the function immediately
-        with lock:
-            call_index = will_run_index
-            will_run_index += 1
-            _was_running = is_running
-            if not is_running:
-                is_running = True
-
-        # If is_running was True, we will notify the next call so that it skips
-        if _was_running:
-            # First, we notify the other calls to skip their execution
-            with lock:
-                next_condition.notify_all()
-
-            # Now, we wait for our own notification
-            with next_condition:
-                while is_running and will_run_index == call_index:
-                    # We wait until we are notified that the function has finished
-                    # or that we are the next one to run
-                    next_condition.wait()
-            # If we are here, it means we were notified that the function has finished
-            if will_run_index != call_index:
-                # If will_run_index has changed, it means we are not the next one to run
-                return None
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            with lock:
-                is_running = False
-                next_condition.notify_all()
-    return call
-
-
 class ViserGui:
     _component_handlers = {
         components.Button: lambda self: self.create_button,
@@ -136,7 +96,7 @@ class ViserGui:
                 self.create_component(handle, control_panel_gui, model)
             if main_gui is not None:
                 if isinstance(main_gui, components.MatplotlibFigure):
-                    dispatch = _sync_render_callback()
+                    dispatch = make_sync_throttled_dispatcher()
                     figure_cache = {}
 
                     def render(*args, **kwargs):
@@ -145,7 +105,10 @@ class ViserGui:
                         import matplotlib.backends.backend_agg as backend_agg
                         """Render the Matplotlib figure."""
 
+                        import time
+                        start = time.time()
                         with matplotlib.rc_context():
+                            print(threading.get_ident(), "Rendering Matplotlib figure")
                             render_fn = _bind_evaluate(model, main_gui.render)
                             figure = None
                             if main_gui.render in figure_cache and figure_cache[main_gui.render][0] is render_fn:
@@ -162,10 +125,13 @@ class ViserGui:
                             h = handle.camera.image_height / self.dpr
                             canvas.figure.set_size_inches(w / dpi, h / dpi, forward=True)
                             canvas.figure.set_dpi(dpi)
+                            start_time = time.time()
                             canvas.draw()
+                            print(time.time() - start_time, "seconds to draw figure", (w,h), dpi)
                             mv = canvas.buffer_rgba()
                             array = np.frombuffer(mv, dtype=np.uint8).reshape(mv.shape)
                             handle.set_background_image(array)
+                        print(time.time() - start, w, h, dpi)
 
                     # MatplotlibFigure is a special case, handled by the server
                     dispatch(render)

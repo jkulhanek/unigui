@@ -78,16 +78,25 @@ function setValue(gui, element, key, value, model) {
     }
   } else if (key === "render") {
     const state = element._renderState || {};
+    state.callback_id = value.callback_id;
     element._renderState = state;
-
     async function render() {
+      const currentTask = [...state.nextTask];
+      state.nextTask = null;
       try {
         const bbox = element.getBoundingClientRect();
-        var bitmap = await gui.remoteCall(value.callback_id, [[bbox.width, bbox.height]], {}, "render_matplotlib_figure");
-        bitmap = eval(`(${bitmap})`);
-        element.setAttribute("src", bitmap);
-        while (state.renderRequested) {
-          state.renderRequested = false;
+        const [callback_id, width, height] = currentTask;
+        var bitmap = await gui.remoteCall(callback_id, [[width, height]], {}, "render_matplotlib_figure");
+        // Set Blob as image source
+        const blob = new Blob([bitmap.data], { type: bitmap.mime });
+        const url = URL.createObjectURL(blob);
+        element.setAttribute("src", url);
+        // Revoke the object URL after the image has loaded
+        // to avoid memory leaks
+        element.onload = () => {
+          URL.revokeObjectURL(url);
+        };
+        while (state.nextTask && (state.nextTask[0] !== currentTask[0] || state.nextTask[1] !== currentTask[1] || state.nextTask[2] !== currentTask[2])) {
           await render();
         }
       } finally {
@@ -95,18 +104,19 @@ function setValue(gui, element, key, value, model) {
       }
     }
     if (!element._renderInitialized) {
-      const ro = new ResizeObserver(() => {
-        if (state.renderTask && !state.renderTask.done) {
-          state.renderRequested = true;
-        } else {
+      const ro = new ResizeObserver((e) => {
+        const width = Math.round(e[0].contentRect.width);
+        const height = Math.round(e[0].contentRect.height);
+        state.nextTask = [value.callback_id, width, height];
+        if (!state.renderTask || state.renderTask.done) {
           state.renderTask = render();
         }
       });
       ro.observe(element, { box: 'border-box' });
     }
-    if (state.renderTask && !state.renderTask.done) {
-      state.renderRequested = true;
-    } else {
+    const bbox = element.getBoundingClientRect();
+    state.nextTask = [value.callback_id, bbox.width, bbox.height];
+    if (!state.renderTask || state.renderTask.done) {
       state.renderTask = render();
     }
   } else {
@@ -232,6 +242,8 @@ class WebSocketConnector {
     this._disableOnChange = false;
     this._subscriptions = {};
     this._thread_counter = 0;
+
+    this._toDelete = [];
   }
 
   _on_message(message) {
@@ -275,23 +287,35 @@ class WebSocketConnector {
     this._thread_counter++;
     return await new Promise((resolve, reject) => {
       this._subscriptions[thread] = [resolve, reject];
-      socket.send(JSON.stringify({
+      message = {
         thread,
         ...message,
-      }));
+        ...this.getToDeleteMessage(),
+      };
+      socket.send(JSON.stringify(message));
     });
   }
 
+  getToDeleteMessage() {
+    if (this._toDelete.length > 0) {
+      const toDelete = this._toDelete;
+      this._toDelete = [];
+      return { deleted_ids: toDelete };
+    }
+    return {};
+  }
+
   async run(model) {
-    this._trackGC(model);
     model.onchange(async (changes) => {
       if (this._disableOnChange) return;
       await this._ensureSocket();
       this.send({
         type: "update",
         changes: changes,
+        ...this.getToDeleteMessage(),
       });
     });
+    this._trackGC(model);
   }
 
   start(model) {
@@ -355,12 +379,31 @@ class WebSocketConnector {
       let message;
       if (event.data instanceof Blob) {
         const blob = event.data;
-        const headerLength = new DataView(await blob.slice(0, 4).arrayBuffer()).getUint32(0, false);
-        message = JSON.parse(await blob.slice(4, 4 + headerLength).text());
-        // Read binnary buffers
-        if (blob.size > 4 + headerLength) {
-          message.payload = blob.slice(4 + headerLength);
+        const numBuffers = new DataView(await blob.slice(0, 4).arrayBuffer()).getUint32(0, false);
+        const bufferSizesData = new DataView(await blob.slice(4, 4 + 4 * numBuffers).arrayBuffer());
+        let offset = 4 + 4 * numBuffers;
+        const buffers = [];
+        for (let i = 0; i < numBuffers; i++) {
+          const bufferSize = bufferSizesData.getUint32(i * 4, false);
+          const buffer = await blob.slice(offset, offset + bufferSize);
+          offset += bufferSize;
+          buffers.push(buffer);
         }
+        message = JSON.parse(await buffers[0].text());
+        // Fill in the buffers
+        const fillBuffers = (obj) => {
+          if (obj && typeof obj === 'object') {
+            for (const key in obj) {
+              if (obj[key] && typeof obj[key] === 'object' && obj[key].__buffer__ !== undefined) {
+                const index = obj[key].__buffer__;
+                obj[key] = buffers[index+1];
+              } else {
+                fillBuffers(obj[key]);
+              }
+            }
+          }
+        };
+        fillBuffers(message);
       } else {
         message = JSON.parse(event.data);
       }
@@ -393,16 +436,10 @@ class WebSocketConnector {
             gcCount[callback_id]--;
             if (gcCount[callback_id] <= 0) {
               delete gcCount[callback_id];
-              deletedObjects.push(callback_id);
+              this._toDelete.push(callback_id);
             }
           }
         }
-      }
-      if (deletedObjects.length > 0) {
-        this.send({
-          type: "garbage_collect",
-          deleted_ids: deletedObjects,
-        });
       }
     });
   }

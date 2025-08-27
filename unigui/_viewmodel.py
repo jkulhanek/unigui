@@ -4,13 +4,14 @@ import copy
 from functools import partial
 import threading
 from typing import Generic, TypeVar, Callable, Union, Any, Optional, Set
+from ._utils import make_async_throttled_dispatcher
 
 
 T = TypeVar('T')
 M = TypeVar('M', bound='ViewModel')
 
 
-def function_dependencies(dependencies=None):
+def function_dependencies(dependencies=None, **kwargs):
     def wrap(fn):
         _dependencies = dependencies
         if _dependencies is None:
@@ -29,64 +30,24 @@ def function_dependencies(dependencies=None):
             _dependencies = set(dependencies)
         def getter(self):
             return partial(fn, self)
-        return computed_property(getter, dependencies=_dependencies)
+        return computed_property(getter, dependencies=_dependencies, **kwargs)
     return wrap
 
-
-def _make_sync_callback():
-    lock = threading.Lock()
-    next_condition = threading.Condition(lock)
-    is_running = False
-    will_run_index = 0
-
-    def call(fn, *args, **kwargs):
-        nonlocal is_running, will_run_index
-        # If is_running is False, we can call the function immediately
-        with lock:
-            call_index = will_run_index
-            will_run_index += 1
-            _was_running, is_running = is_running, True
-
-        # If is_running was True, we will notify the next call so that it skips
-        print("wr", _was_running)
-        if _was_running:
-            # First, we notify the other calls to skip their execution
-            with lock:
-                next_condition.notify_all()
-
-            # Now, we wait for our own notification
-            with next_condition:
-                while is_running and will_run_index == call_index:
-                    # We wait until we are notified that the function has finished
-                    # or that we are the next one to run
-                    next_condition.wait()
-            # If we are here, it means we were notified that the function has finished
-            if will_run_index != call_index:
-                # If will_run_index has changed, it means we are not the next one to run
-                return None
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            with lock:
-                is_running = False
-                next_condition.notify_all()
-    return call
 
 
 class computed_property(Generic[M, T]):
     def __init__(self, 
                  getter: Callable[[M], T]=None, 
-                 dependencies: Set[str]=None):
+                 dependencies: Set[str]=None,
+                 asynchronous: bool = False):
         self.getter = getter
         self.dependencies = set(dependencies)
+        self.asynchronous = asynchronous
         self._cache = None
+        if asynchronous:
+            self._dispatcher = make_async_throttled_dispatcher()
 
-    def __new__(cls, arg0=None, dependencies=None, *, getter=None, **kwargs):
-        if arg0 is not None:
-            if callable(arg0):
-                getter = arg0
-            else:
-                dependencies = arg0
+    def __new__(cls, getter=None, *, dependencies=None, **kwargs):
         if dependencies is not None:
             dependencies = set(dependencies)
         if getter is None:
@@ -100,13 +61,30 @@ class computed_property(Generic[M, T]):
         return obj
 
     def __get__(self, instance: M, owner: type) -> T:
+        del owner
         if instance is None:
             return self
+        return self.get(instance)
+
+    def get(self, instance: M, name: Optional[str] = None) -> T:
         new_request = tuple((name, getattr(instance, name)) for name in self.dependencies)
         if self._cache is None or new_request != self._cache[0]:
             # If the cache is empty or the dependencies have changed, recompute
-            self._cache = (new_request, self.getter(instance))
-        return self._cache[1]
+            if not self.asynchronous or name is None or self._cache is None:
+                self._cache = (new_request, self.getter(instance))
+                output = self._cache[1]
+            else:
+                output = self._cache[1]
+
+                def _recompute():
+                    value = self.getter(instance)
+                    self._cache = (new_request, value)
+                    if value != output:
+                        instance._notify_update({name: value})
+                self._dispatcher(_recompute)
+        else:
+            output = self._cache[1]
+        return output
 
     def __set__(self, instance: M, value: T):
         raise AttributeError("Cannot set a computed property")
@@ -180,7 +158,7 @@ class ViewModel(object):
     def update(self, changes):
         computed_properties = self._get_sorted_computed_properties()
         old_computed_values = {
-            name: getattr(self, name) for name, _ in computed_properties
+            name: prop.get(self, name) for name, prop in computed_properties
         }
 
         old_values = {}
@@ -189,21 +167,24 @@ class ViewModel(object):
             old_values[key] = old_value
             object.__setattr__(self, key, value)
 
-        for name, prop in self._get_sorted_computed_properties():
+        for name, prop in computed_properties:
             if prop.dependencies.intersection(changes.keys()):
                 # If any of the dependencies have changed, recompute the property
-                new_value = getattr(self, name)
+                new_value = prop.get(self, name)
                 if new_value != old_computed_values[name]:
                     # If the computed property value has changed, update it
                     old_values[name] = old_computed_values[name]
                     changes[name] = new_value
 
+        self._notify_update(changes)
+        return old_values
+
+    def _notify_update(self, changes):
         # Notify all callbacks that the value has changes
         if not hasattr(self, '_callbacks'):
             super().__setattr__('_callbacks', [])
         for callback in self._callbacks:
             callback(changes)
-        return old_values
 
 
 def _get_ast_lambda(idx=0):

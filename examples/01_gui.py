@@ -24,21 +24,20 @@ class CustomVM(ViewModel):
     def test(self):
         print("test method called")
 
-    @computed_property(dependencies=("size", "selected_tab"))
+    @computed_property(dependencies=("size", "selected_tab"), asynchronous=True)
     def bitmap(self):
         w, h = self.size
+        selected_tab = self.selected_tab
 
         # Draw a red circle to blue background using PIL
-        import time
-        time.sleep(0.1)
         from PIL import Image, ImageDraw
         rgb = bytearray(w * h * 3)
         img = Image.new("RGBA", (w, h), (0, 0, 255))
         draw = ImageDraw.Draw(img)
-        draw.ellipse((0, 0, w, h), fill=(255, int(self.selected_tab)*120, 0))
+        draw.ellipse((0, 0, w, h), fill=(255, int(selected_tab)*120, 0))
         img_rgb = img.convert("RGBA")
         rgb[:] = img_rgb.tobytes()
-        return components.Bitmap(self.size, rgb)
+        return components.Bitmap((w, h), rgb)
 
 
 if __name__ == "__main__":
