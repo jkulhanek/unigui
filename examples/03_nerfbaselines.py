@@ -3,7 +3,7 @@ from contextlib import ExitStack
 import sys, os
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 from unigui import _components as components
-from unigui._viewmodel import ViewModel, bind
+from unigui._viewmodel import ViewModel, bind, pure
 
 
 class ViewerViewModel(ViewModel):
@@ -54,11 +54,11 @@ gui_spec = components.HorizontalStack([
         ]),
         components.Tab(label="Trajectory", children=[
             components.Label(text="This is the second tab"),
-            components.Button(label="Click Me Too", onclick=lambda: print("Button in Tab 2 clicked!")),
+            components.Button(label="Click Me Too", onclick=lambda _: print("Button in Tab 2 clicked!")),
         ]),
         components.Tab(label="Info", children=[
             components.Label(text="This is the second tab"),
-            components.Button(label="Click Me Too", onclick=lambda: print("Button in Tab 2 clicked!")),
+            components.Button(label="Click Me Too", onclick=pure(lambda _: print("Button in Tab 2 clicked!"))),
         ]),
     ])
 ])
@@ -67,7 +67,7 @@ gui_spec = components.HorizontalStack([
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Unigui Example")
-    parser.add_argument("--backend", choices=["viser", "qt", "web"], default="web")
+    parser.add_argument("--backend", choices=["viser", "qt", "web", "web-static"], default="web")
     args = parser.parse_args()
 
     model = ViewerViewModel()
@@ -80,6 +80,9 @@ if __name__ == "__main__":
             gui = stack.enter_context(PyQtGui(gui_spec, model))
         elif args.backend == "web":
             from unigui.web._web import WebGui
+            gui = stack.enter_context(WebGui(gui_spec, lambda: model, port=8080))
+        elif args.backend == "web-static":
+            from unigui.web._web_static import WebGui
             gui = stack.enter_context(WebGui(gui_spec, lambda: model, port=8080))
         else:
             raise ValueError("Unknown backend specified")

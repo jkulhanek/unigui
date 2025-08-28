@@ -1,6 +1,5 @@
 # TODO: safe thread and process handling
 import struct
-import contextlib
 import base64
 import traceback
 import html
@@ -9,7 +8,6 @@ import threading
 import time
 import queue
 import multiprocessing
-import copy
 import json
 import ast
 import os
@@ -22,37 +20,15 @@ import io
 from typing import cast, Any, Optional
 from http.server import SimpleHTTPRequestHandler
 from http.server import ThreadingHTTPServer
-from .._websocket import httpserver_websocket_handler, ConnectionClosed
+from ._websocket import httpserver_websocket_handler, ConnectionClosed
 from .. import _components as components
-from .._viewmodel import bind, setter_callback
+from .._viewmodel import bind, ViewModelProxy, computed_property, get_dependencies, IgnoreUpdate, pure
 from .._utils import make_sync_throttled_dispatcher
 
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 _JS_MODEL_NAME = "window.model"
-
-
-@contextlib.contextmanager
-def profile():
-    ## import time
-    ## start_time = time.time()
-    ## import cProfile, pstats, io as _io
-    ## pr = cProfile.Profile(); pr.enable()
-    ## yield
-    ## pr.disable()
-    ## print("Matplotlib figure rendered in", time.time() - start_time, "seconds")
-    ## s=_io.StringIO(); p=pstats.Stats(pr, stream=s).sort_stats("cumtime")
-    ## p.print_stats(25); print(s.getvalue())
-    t0_wall = time.perf_counter()
-    t0_cpu  = time.thread_time()          # per-thread CPU since Python 3.7
-
-    yield
-
-    dt_wall = time.perf_counter() - t0_wall
-    dt_cpu  = time.thread_time()  - t0_cpu
-    dt_wait = dt_wall - dt_cpu
-    print("Wall time:", dt_wall, "CPU time:", dt_cpu, "Wait time:", dt_wait)
 
 
 def _render_matplotlib_figure_wrapper(fn, cache):
@@ -78,7 +54,6 @@ def _render_matplotlib_figure_wrapper(fn, cache):
             output = io.BytesIO()
             canvas.figure.savefig(output, format=format, dpi=dpi,
                                   facecolor=canvas.figure.get_facecolor())
-                # bitmap_b64 = base64.b64encode(output.getvalue()).decode("utf-8")
             output.name = f"figure.{format}"
             output.seek(0)
             if format == "png":
@@ -93,7 +68,6 @@ def _render_matplotlib_figure_wrapper(fn, cache):
                 "mime": mimetype,
                 "data": output,
             }
-            # return f'"data:{mimetype};base64,{bitmap_b64}"'
     return inner
 
 _wrappers = {
@@ -127,6 +101,8 @@ def to_js(node, names=()):
         return repr(node.value)
     elif isinstance(node, ast.Call):
         # Only some functions will be supported here
+        if isinstance(node.func, ast.Name) and node.func.id == "print" and len(node.args) == 1:
+            return f"console.log({to_js(node.args[0], names)})"
         if isinstance(node.func, ast.Name) and node.func.id == "setattr" and isinstance(node.args[1], ast.Constant):
             if len(node.args) != 3:
                 raise ValueError("setattr requires exactly 3 arguments")
@@ -194,6 +170,7 @@ def _js_bind(binding):
 
 
 def _bind_evaluate(model, binding):
+    if not model: return None
     if isinstance(binding, bind):
         return binding(model)
     return binding
@@ -208,29 +185,6 @@ def _get_data_bind(bindings):
     if not out:
         return None
     return f"{{{','.join(out)}}}"
-
-
-def _ast_bind_model(setter_cb):
-    model_arg_id = setter_cb.args.args[0].arg
-    class Visitor(ast.NodeTransformer):
-        def visit_Name(self, node):
-            if isinstance(node.ctx, ast.Load) and node.id == model_arg_id:
-                return JSString(string=_JS_MODEL_NAME)
-            return node
-    body = Visitor().visit(copy.deepcopy(setter_cb.body))
-    new_lambda = ast.Lambda(
-        args=ast.arguments(
-            args=setter_cb.args.args[1:],
-            vararg=setter_cb.args.vararg,
-            kwonlyargs=setter_cb.args.kwonlyargs,
-            posonlyargs=setter_cb.args.posonlyargs,
-            kwarg=setter_cb.args.kwarg,
-            defaults=[],
-            kw_defaults=[],
-        ),
-        body=body
-    )
-    return ast.fix_missing_locations(new_lambda)
 
 
 def _make_attrs_string(model, map_value, attrs, data_bind_attrs=None):
@@ -269,24 +223,27 @@ def _make_attrs_string(model, map_value, attrs, data_bind_attrs=None):
                 # For bindings the value will be fixed automatically
                 data_init[key] = value
     if data_init:
-        data_init_str = '{' + ','.join(f'"{k}":{map_value(v)}' for k, v in data_init.items()) + '}'
+        data_init_str = '{' + ','.join(f'"{k}":{map_value(model, v)}' for k, v in data_init.items()) + '}'
         out += f' data-init="{html.escape(data_init_str)}"'
     return out
 
 
 def create_button(gui, model, create_component, map_value):
     del create_component  # Unused in this function
+    component_name = type(gui).__name__
     attrs_string = _make_attrs_string(model, map_value, {
         "html": gui.label,
         "disabled": gui.disabled,
         "onclick": gui.onclick,
         "visible": gui.visible,
+        "data-component": component_name,
     })
     return f"""<button {attrs_string}>{_bind_evaluate(model, gui.label)}</button>"""
 
 
 def create_colorpicker(gui, model, create_component, map_value):
     del create_component  # Unused in this function
+    component_name = type(gui).__name__
     attrs_string = _make_attrs_string(model, map_value, {
         "type": "color",
         "value": gui.value,
@@ -294,25 +251,28 @@ def create_colorpicker(gui, model, create_component, map_value):
         "visible": gui.visible,
     })
     # Add attribute bindings
-    html = f"""<div class="input-wrapper"><input{attrs_string}/></div>"""
+    html = f"""<div data-component="{component_name}" class="input-wrapper"><input{attrs_string}/></div>"""
     return html
 
 
 def create_textbox(gui, model, create_component, map_value):
     del create_component  # Unused in this function
+    component_name = type(gui).__name__
     attrs_string = _make_attrs_string(model, map_value, {
         "value": gui.text,
         "disabled": gui.disabled,
         "visible": gui.visible,
     })
     # Add attribute bindings
-    html = f"""<div class="input-wrapper"><input type="text"{attrs_string} /></div>"""
+    html = f"""<div data-component="{component_name}" class="input-wrapper"><input type="text"{attrs_string} /></div>"""
     return html
 
 def create_label(gui, model, create_component, map_value):
     del create_component  # Unused in this function
+    component_name = type(gui).__name__
     attrs_string = _make_attrs_string(model, map_value, {
         "visible": gui.visible,
+        "data-component": component_name,
     }, {
         "html": gui.text,
         "visible": gui.visible,
@@ -322,6 +282,7 @@ def create_label(gui, model, create_component, map_value):
 
 def create_checkbox(gui, model, create_component, map_value):
     del create_component  # Unused in this function
+    component_name = type(gui).__name__
     attrs_string = _make_attrs_string(model, map_value, {
         "checked": gui.checked,
         "disabled": gui.disabled,
@@ -332,12 +293,13 @@ def create_checkbox(gui, model, create_component, map_value):
             "html": gui.label,
         })
         html += f' <label{attrs_string}>{_bind_evaluate(model, gui.label)}</label>'
-    html = f'<div class="checkbox"{_make_attrs_string(model, map_value, {"visible": gui.visible})}>{html}</div>'
+    html = f'<div data-component="{component_name}" class="checkbox"{_make_attrs_string(model, map_value, {"visible": gui.visible})}>{html}</div>'
     return html
 
 
 def create_slider(gui, model, create_component, map_value):
     del create_component  # Unused in this function
+    component_name = type(gui).__name__
     attrs_string = _make_attrs_string(model, map_value, {
         "value": gui.value,
         "min": gui.min,
@@ -345,12 +307,13 @@ def create_slider(gui, model, create_component, map_value):
         "disabled": gui.disabled,
         "visible": gui.visible,
     })
-    html = f"""<div class="input-wrapper"><input type="range"{attrs_string} /></div>"""
+    html = f"""<div class="input-wrapper" data-component="{component_name}"><input type="range"{attrs_string} /></div>"""
     return html
 
 
 def create_dropdown(gui, model, create_component, map_value):
     del create_component  # Unused in this function
+    component_name = type(gui).__name__
     attrs_string = _make_attrs_string(model, map_value, {
         "disabled": gui.disabled,
     }, {
@@ -363,16 +326,18 @@ def create_dropdown(gui, model, create_component, map_value):
     options_html = ''.join(
         f'<option value="{opt}" {"selected" if opt == value else ""}>{opt}</option>' for opt in options
     )
-    return f"""<div class="input-wrapper"><select{attrs_string}>{options_html}</select></div>"""
+    return f"""<div class="input-wrapper" data-component="{component_name}"><select{attrs_string}>{options_html}</select></div>"""
 
 
 def create_field(gui, model, create_component, map_value):
+    component_name = type(gui).__name__
     label_attrs_string = _make_attrs_string(model, map_value, {}, {
         "html": gui.label,
     })
     attrs_string = _make_attrs_string(model, map_value, {
         "visible": gui.visible,
         "class": "field",
+        "data-component": component_name,
     })
     component_html = create_component(gui.input, model, map_value)
     html = f'<div{attrs_string}><label{label_attrs_string}>{_bind_evaluate(model, gui.label)}</label>{component_html}</div>'
@@ -380,8 +345,9 @@ def create_field(gui, model, create_component, map_value):
 
 
 def create_control_panel(gui, model, create_component, map_value, attrs=None):
+    component_name = type(gui).__name__
     attrs = attrs or {"class": "controls v-stack"}
-    html = f'<div {_make_attrs_string(model, map_value, attrs)}>'
+    html = f'<div data-component="{component_name}" {_make_attrs_string(model, map_value, attrs)}>'
     for child in gui.children:
         component = create_component(child, model, map_value)
         html += component
@@ -390,7 +356,8 @@ def create_control_panel(gui, model, create_component, map_value, attrs=None):
 
 
 def create_vertical_stack(gui, model, create_component, map_value):
-    html = f'<div class="v-stack">'
+    component_name = type(gui).__name__
+    html = f'<div class="v-stack" data-component="{component_name}">'
     for child in gui.children:
         component = create_component(child, model, map_value)
         html += component
@@ -399,6 +366,7 @@ def create_vertical_stack(gui, model, create_component, map_value):
 
 
 def create_horizontal_stack(gui, model, create_component, map_value):
+    component_name = type(gui).__name__
     sizes = gui.sizes
     if not sizes:
         # Create default sizes
@@ -407,7 +375,7 @@ def create_horizontal_stack(gui, model, create_component, map_value):
             sizes = ['1fr'] * len(gui.children)
         else:
             sizes = ['45ch' if x else '1fr' for x in fixed]
-    html = f'<div class="h-stack" style="grid-template-columns: {" ".join(sizes)}">'
+    html = f'<div class="h-stack" data-component="{component_name}" style="grid-template-columns: {" ".join(sizes)}">'
     for child in gui.children:
         html += create_component(child, model, map_value)
     html += '</div>'
@@ -415,10 +383,11 @@ def create_horizontal_stack(gui, model, create_component, map_value):
 
 
 def create_group(gui, model, create_component, map_value):
+    component_name = type(gui).__name__
     attrs_string = _make_attrs_string(model, map_value, {}, {
         "html": gui.label,
     })
-    html = f'<div class="fieldset"><legend{attrs_string}>{_bind_evaluate(model, gui.label)}</legend><div class="controls">'
+    html = f'<div class="fieldset" data-component="{component_name}"><legend{attrs_string}>{_bind_evaluate(model, gui.label)}</legend><div class="controls">'
     for child in gui.children:
         html += create_component(child, model, map_value)
     html += '</div></div>'
@@ -426,24 +395,29 @@ def create_group(gui, model, create_component, map_value):
 
 
 def create_image(gui, model, create_component, map_value):
+    component_name = type(gui).__name__
     attrs_string = _make_attrs_string(model, map_value, {
         "src": gui.bitmap,
         "size": gui.size if gui.size else None,
         "style": "object-fit: cover;width: 100%",
+        "data-component": component_name,
     })
     return f'<img class="image"{attrs_string}/>'
 
 
 def create_matplotlib_figure(gui, model, create_component, map_value):
+    component_name = type(gui).__name__
     attrs_string = _make_attrs_string(model, map_value, {
         "render": gui.render,
         "style": "object-fit:fill;width: 100%",
+        "data-component": component_name,
     })
     return f'<img class="image"{attrs_string}/>'
 
 
 def create_tabs(gui, model, create_component, map_value):
-    html = '<div class="tabs">'
+    component_name = type(gui).__name__
+    html = f'<div class="tabs" data-component="{component_name}">'
     for i, tab in enumerate(gui.children):
         data_bind_str = None
         if isinstance(gui.selected, bind):
@@ -470,6 +444,7 @@ def create_tabs(gui, model, create_component, map_value):
         attrs_str = _make_attrs_string(model, map_value, {
             "html": tab.label,
         })
+        # TODO: fix id in templated elements
         html += f'<label for="tab-{id(gui)}-{i}" class="tab-label"{attrs_str}>{_bind_evaluate(model, tab.label)}</label>'
     html += '</span>'
     for i, tab in enumerate(gui.children):
@@ -477,6 +452,47 @@ def create_tabs(gui, model, create_component, map_value):
         for child in tab.children:
             html += create_component(child, model, map_value)
         html += '</div>'
+    html += '</div>'
+    return html
+
+
+def make_viewmodel_item_proxy(model, items_binding, index):
+    class Proxy(ViewModelProxy):
+        dependencies = get_dependencies(items_binding.getter_ast)
+        def _getter(model):
+            try:
+                return items_binding(model)[index]
+            except IndexError:
+                raise IgnoreUpdate
+        item = computed_property(_getter, dependencies=('items',))
+        
+        def update(self, changes):
+            if "item" in changes:
+                items = list(items_binding(model))
+                items[index] = changes["item"]
+                if items_binding._setter:
+                    items_binding._setter(model, items)
+                changes.pop("item", None)
+            if changes:
+                super().update(changes)
+    return Proxy(model)
+
+
+def create_repeater(gui, model, create_component, map_value):
+    component_name = type(gui).__name__
+    items = _bind_evaluate(model, gui.items)
+    attrs = _make_attrs_string(model, map_value, {
+        "class": "repeater",
+        "data-component": component_name,
+    }, {
+        "items": gui.items
+    })
+    html = f'<div {attrs}>'
+    html += f'<div data-bind-disable class="repeater-template">{create_component(gui.template, None, map_value)}</div>'
+    for i, _ in enumerate(items):
+        item_model = make_viewmodel_item_proxy(model, gui.items, i)
+        component = f'<div data-bind-disable data-repeater-init class="repeater-item">{create_component(gui.template, item_model, map_value)}</div>'
+        html += component
     html += '</div>'
     return html
 
@@ -521,6 +537,7 @@ def _make_index_html(spec, model, client_id, map_value):
         components.Image: create_image,
         components.MatplotlibFigure: create_matplotlib_figure,
         components.Tabs: create_tabs,
+        components.Repeater: create_repeater,
     }
 
     def create_component(gui, model, map_value):
@@ -532,7 +549,7 @@ def _make_index_html(spec, model, client_id, map_value):
 
     component = create_component(spec, model, map_value)
     initial_state = "{" + ','.join(
-        f'"{key}":{map_value(value)}' for key, value in model.flatten().items()
+        f'"{key}":{map_value(model, value)}' for key, value in model.flatten().items()
     ) + "}"
 
     return """<!DOCTYPE html>
@@ -577,10 +594,10 @@ class LocalRequestHandler:
 
         self._output_queue = output_queue
         self._wrapper_cache = {}
-        model.onchange(lambda changes: self._output_queue.put({
+        model.onchange(lambda _, changes: self._output_queue.put({
             "type": "update",
             "changes": ("{"+",".join(
-                f'"{k}":{self._map_value(v)}' for k, v in changes.items()
+                f'"{k}":{self._map_value(model, v)}' for k, v in changes.items()
             ) + "}")
         }))
 
@@ -588,18 +605,18 @@ class LocalRequestHandler:
     def output_queue(self):
         return self._output_queue
 
-    def _map_value(self, value):
-        if isinstance(value, setter_callback):
-            vstr = to_js(_ast_bind_model(value.setter_ast))
+    def _map_value(self, model, value):
+        if isinstance(value, pure):
+            vstr = to_js(value.ast_node)
         elif callable(value):
-            # TODO: handle callbacks
+            value_bound = partial(value, model)
             if id(value) not in self._callbacks:
-                self._callbacks[id(value)] = value
+                self._callbacks[id(value)] = value_bound
                 def _finalize(id):
                     self._callbacks.pop(id, None)
                 weakref.finalize(value, _finalize, id(value))
             # Register the object to prevent garbage collection
-            self._client_objects[id(value)] = value
+            self._client_objects[id(value)] = value_bound
             vstr = f"new RemoteCall({id(value)})"
         elif isinstance(value, components.Bitmap):
             size = value.get_size()
@@ -1013,6 +1030,10 @@ class WebGui:
         if ":" in self._host:
             return f"[{self._host}]:{self._port}"
         return f"{self._host}:{self._port}"
+
+    def run(self):
+        while True:
+            time.sleep(1)
 
     def close(self):
         # Signal output queues to stop

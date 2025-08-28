@@ -18,6 +18,12 @@ const model = {
   _callbacks: [],
   onchange: function(callback) {
     this._callbacks.push(callback);
+    return callback;
+  },
+  removeCallback: function(callback) {
+    const index = this._callbacks.indexOf(callback);
+    if (index < 0) throw Error(`Missing callback ${callback}`)
+    this._callbacks.splice(index, 1);
   },
   _setattr: function (name, value) {
     this.update({[name]: value});
@@ -47,7 +53,33 @@ const model = {
   },
 };
 
-function setValue(gui, element, key, value, model) {
+function makeViewModelItemProxy(model, item, itemsBinding, index) {
+  const out = {
+    ...model,
+    onchange: (callback) => {
+      const itemCache = { item };
+      const newCallback = (changes, oldValues) => {
+        if (changes.items && changes.items[index] !== itemCache.item) {
+          const oldItem = itemCache.item;
+          itemCache.item = changes.items[index];
+          callback({ ...changes, item: itemCache.item }, { ...oldValues, item: oldItem });
+        }
+      }
+      return model.onchange(newCallback);
+    },
+  };
+  Object.defineProperty(out, "item", {
+    get: () => itemsBinding.get(model)[index],
+    set: (value) => {
+      const newValue = itemsBinding.get(model).slice();
+      newValue.splice(index, 1, value);
+      itemsBinding.set(model, newValue);
+    }
+  });
+  return out;
+}
+
+function setValue(gui, element, key, value, model, binding) {
   if (key === "value") {
     element.value = value;
   } else if (key === "disabled") {
@@ -64,21 +96,53 @@ function setValue(gui, element, key, value, model) {
       opt.textContent = option;
       element.appendChild(opt);
     });
+  } else if (key === "items") {
+    const templateContainer = element.children[0];
+    for (let i = 0; i < value.length; ++i) {
+      if (i >= element.children.length-1) {
+        // Create new child from template
+        const child = templateContainer.cloneNode(true);
+        child.classList.remove("repeater-template");
+        child.classList.add("repeater-item");
+        child.removeAttribute("data-bind-disable");
+        element.appendChild(child);
+        const { callbacks } = gui.attachDOM(child, makeViewModelItemProxy(model, value[i], binding, i));
+        child.attachedCallbacks = callbacks;
+        child.setAttribute("data-bind-disable", "true");
+      } else if (element.children[i+1].hasAttribute("data-repeater-init")) {
+        const child = element.children[i+1];
+        child.removeAttribute("data-bind-disable");
+        child.removeAttribute("data-repeater-init");
+        const { callbacks } = gui.attachDOM(child, makeViewModelItemProxy(model, value[i], binding, i));
+        child.attachedCallbacks = callbacks;
+        child.setAttribute("data-bind-disable", "true");
+      }
+    }
+    for (let i = value.length+1; i < element.children.length; ++i) {
+      // Remove extra children
+      const child = element.children[i];
+      element.removeChild(child);
+      for (const cb of child.attachedCallbacks) {
+        model.removeCallback(cb);
+      }
+    }
   } else if (key === "visible") {
     element.classList.toggle("hidden", !value);
   } else if (key.startsWith("on")) {
     // If the value is a RemoteCall, make it remote dispatch
     if (value instanceof RemoteCall) {
       const callback = (...args) => {
+        // TODO: add current model view
         gui.dispatchCallback(value.callback_id);
       };
       element[key] = callback;
     } else {
-      element[key] = value;
+      element[key] = () => value(model);
     }
   } else if (key === "render") {
     const state = element._renderState || {};
     state.callback_id = value.callback_id;
+    console.log("rendering id", state.callback_id);
     element._renderState = state;
     async function render() {
       const currentTask = [...state.nextTask];
@@ -86,7 +150,7 @@ function setValue(gui, element, key, value, model) {
       try {
         const bbox = element.getBoundingClientRect();
         const [callback_id, width, height] = currentTask;
-        var bitmap = await gui.remoteCall(callback_id, [[width, height]], {}, "render_matplotlib_figure");
+        var bitmap = await gui.remoteCall(state.callback_id, [[width, height]], {}, "render_matplotlib_figure");
         // Set Blob as image source
         const blob = new Blob([bitmap.data], { type: bitmap.mime });
         const url = URL.createObjectURL(blob);
@@ -134,33 +198,48 @@ class RemoteCall {
 class Gui {
   constructor({ connector }) {
     this.connector = connector;
+    this.dispatchCallback = this.dispatchCallback.bind(this);
+    this.remoteCall = this.remoteCall.bind(this);
   }
 
-  dispatchCallback(callback_id) {
-    this.connector.send({
-      type: "callback",
-      callback_id: callback_id,
-    });
+  async dispatchCallback(callback_id) {
+    try {
+      this.connector.gcIncrement(callback_id);
+      await this.connector.send({
+        type: "callback",
+        callback_id: callback_id,
+      });
+    } finally {
+      this.connector.gcDecrement(callback_id);
+    }
   }
 
   async remoteCall(callback_id, args, kwargs, wrapper) {
-    return await this.connector.call({
-      callback_id: callback_id,
-      type: "call",
-      args: args,
-      kwargs: kwargs,
-      wrapper: wrapper,
-    });
+    try {
+      this.connector.gcIncrement(callback_id);
+      return await this.connector.call({
+        callback_id: callback_id,
+        type: "call",
+        args: args,
+        kwargs: kwargs,
+        wrapper: wrapper,
+      });
+    } finally {
+      this.connector.gcDecrement(callback_id);
+    }
   }
 
   setupObserver(element, key, cb) {
     if (key === 'value') {
-      element.addEventListener("changing", (event) => {
-        cb(event.target.value);
-      });
-      element.addEventListener("input", (event) => {
-        cb(event.target.value);
-      });
+      const updateCb = (event) => {
+        let value = event.target.value;
+        if (event.target.type === "range") {
+          value = 1 * value;
+        }
+        cb(value);
+      }
+      element.addEventListener("changing", updateCb);
+      element.addEventListener("input", updateCb);
     } else if (key === 'size') {
       var oldbb = {width: -1, height: -1};
       const ro = new ResizeObserver((entries) => {
@@ -180,10 +259,12 @@ class Gui {
     }
   }
 
-  attachDOM(root) {
-    root = root || document;
+  attachDOM(root, model) {
     // Apply bindings
+    const callbacks = [];
     [...root.querySelectorAll("[data-bind]")].forEach(element => {
+      // Exclude all elements with data-bind-disable as a parent
+      if (element.closest("[data-bind-disable]")) return;
       var binding_str = element.getAttribute("data-bind");
       if (!binding_str) return;
       var binding = eval(`(${binding_str})`);
@@ -194,24 +275,28 @@ class Gui {
         }
         if (binding[key].get) {
           oldValues[key] = binding[key].get(model);
+          setValue(gui, element, key, oldValues[key], model, binding[key]);
         }
         if (binding[key].set) {
           this.setupObserver(element, key, (value) => binding[key].set(model, value));
         }
       }
-      model.onchange(() => {
+      const updateDOM = () => {
         for (var key in binding) {
           if (!binding[key].get) continue;
           var newValue = binding[key].get(model);
           if (newValue !== oldValues[key]) {
-            setValue(gui, element, key, newValue, model);
+            setValue(gui, element, key, newValue, model, binding[key]);
             oldValues[key] = newValue;
           }
         }
-      });
+      }
+      callbacks.push(model.onchange(updateDOM));
     });
 
     [...root.querySelectorAll("[data-init]")].forEach(element => {
+      // Exclude all elements with .repeater-template as a parent
+      if (element.closest(".repeater-template")) return;
       var init_str = element.getAttribute("data-init");
       if (!init_str) return;
       var init = eval(`(${init_str})`);
@@ -220,16 +305,18 @@ class Gui {
         setValue(gui, element, key, newValue, model);
       }
     });
+    return {
+      callbacks
+    };
   }
 
   start({ initialChanges=null }) {
-    this.attachDOM();
-    
     if (initialChanges !== null) {
       // Apply initial changes to the model
       model.build(initialChanges);
     }
 
+    this.attachDOM(document, model);
     this.connector.start(model);
   }
 }
@@ -243,7 +330,8 @@ class WebSocketConnector {
     this._subscriptions = {};
     this._thread_counter = 0;
 
-    this._toDelete = [];
+    this._toDelete = new Set();
+    this._gcCount = {};
   }
 
   _on_message(message) {
@@ -297,10 +385,10 @@ class WebSocketConnector {
   }
 
   getToDeleteMessage() {
-    if (this._toDelete.length > 0) {
+    if (this._toDelete.size > 0) {
       const toDelete = this._toDelete;
-      this._toDelete = [];
-      return { deleted_ids: toDelete };
+      this._toDelete = new Set();
+      return { deleted_ids: [...toDelete] };
     }
     return {};
   }
@@ -415,30 +503,39 @@ class WebSocketConnector {
     return socket;
   }
 
+  gcIncrement(callback_id) {
+    this._toDelete.delete(callback_id);
+    if (!this._gcCount[callback_id]) {
+      this._gcCount[callback_id] = 0;
+    }
+    this._gcCount[callback_id]++;
+  }
+
+  gcDecrement(callback_id) {
+    if (this._gcCount[callback_id]) {
+      this._gcCount[callback_id]--;
+      if (this._gcCount[callback_id] <= 0) {
+        delete this._gcCount[callback_id];
+        this._toDelete.add(callback_id);
+      }
+    }
+  }
+
   _trackGC(model) {
     // Track remote GC
-    const gcCount = {};
+    this._gcCount = {};
     model.onchange((changes, oldchanges) => {
       const deletedObjects = [];
       for (const key in changes) {
         if (changes[key] instanceof RemoteCall) {
           const callback_id = changes[key].callback_id;
-          if (!gcCount[callback_id]) {
-            gcCount[callback_id] = 0;
-          }
-          gcCount[callback_id]++;
+          this.gcIncrement(callback_id);
         }
       }
       for (const key in oldchanges) {
         if (oldchanges[key] instanceof RemoteCall) {
           const callback_id = oldchanges[key].callback_id;
-          if (gcCount[callback_id]) {
-            gcCount[callback_id]--;
-            if (gcCount[callback_id] <= 0) {
-              delete gcCount[callback_id];
-              this._toDelete.push(callback_id);
-            }
-          }
+          this.gcDecrement(callback_id);
         }
       }
     });

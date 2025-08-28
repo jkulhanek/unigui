@@ -1,3 +1,5 @@
+import builtins
+import dataclasses
 import ast
 import inspect
 import copy
@@ -11,6 +13,21 @@ T = TypeVar('T')
 M = TypeVar('M', bound='ViewModel')
 
 
+class IgnoreUpdate(Exception):
+    pass
+
+
+def get_dependencies(fn_ast):
+    model_name = fn_ast.args.args[0].arg
+    dependencies = set()
+    # Now, detect the dependencies
+    for node in ast.walk(fn_ast):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == model_name:
+            # This is an attribute access, add it to dependencies
+            dependencies.add(node.attr)
+    return dependencies
+
+
 def function_dependencies(dependencies=None, **kwargs):
     def wrap(fn):
         _dependencies = dependencies
@@ -19,20 +36,11 @@ def function_dependencies(dependencies=None, **kwargs):
             from executing import Source
             frame = inspect.currentframe().f_back
             function_ast = Source.executing(frame).node
-            assert function_ast.args.args[0].arg == "self", "First argument of the function must be 'self'" 
-            _dependencies = set()
-            # Now, detect the dependencies
-            for node in ast.walk(function_ast):
-                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
-                    # This is an attribute access, add it to dependencies
-                    _dependencies.add(node.attr)
+            _dependencies = get_dependencies(function_ast)
         else:
             _dependencies = set(dependencies)
-        def getter(self):
-            return partial(fn, self)
-        return computed_property(getter, dependencies=_dependencies, **kwargs)
+        return computed_property(lambda _: partial(fn), dependencies=_dependencies, **kwargs)
     return wrap
-
 
 
 class computed_property(Generic[M, T]):
@@ -66,12 +74,18 @@ class computed_property(Generic[M, T]):
             return self
         return self.get(instance)
 
+    def __set__(self, instance: M, value: T):
+        raise AttributeError("Cannot set a computed property")
+
     def get(self, instance: M, name: Optional[str] = None) -> T:
         new_request = tuple((name, getattr(instance, name)) for name in self.dependencies)
         if self._cache is None or new_request != self._cache[0]:
             # If the cache is empty or the dependencies have changed, recompute
             if not self.asynchronous or name is None or self._cache is None:
-                self._cache = (new_request, self.getter(instance))
+                try:
+                    self._cache = (new_request, self.getter(instance))
+                except IgnoreUpdate:
+                    if self._cache is None: raise
                 output = self._cache[1]
             else:
                 output = self._cache[1]
@@ -86,9 +100,6 @@ class computed_property(Generic[M, T]):
             output = self._cache[1]
         return output
 
-    def __set__(self, instance: M, value: T):
-        raise AttributeError("Cannot set a computed property")
-
 
 class ViewModel(object):
     def __init__(self):
@@ -101,13 +112,16 @@ class ViewModel(object):
             value = getattr(cls, name, None)
             if isinstance(value, computed_property):
                 continue
+            if isinstance(value, dataclasses.Field):
+                if value.default_factory is not dataclasses.MISSING:
+                    value = value.default_factory()
+                elif value.default is not dataclasses.MISSING:
+                    value = copy.deepcopy(value.default)
+                else:
+                    value = None
             setattr(self, name, value)
 
     def __setattr__(self, name: str, value: T):
-        if isinstance(value, setter_callback):
-            value = copy.copy(value)
-            # If the value is a setter_callback, we need to set the model
-            value.model = self
         if name.startswith('_'):
             # Skip private attributes
             object.__setattr__(self, name, value)
@@ -117,6 +131,10 @@ class ViewModel(object):
 
     def onchange(self, callback: Optional[Callable[[M, Set[str]], None]] = None):
         self._callbacks.append(callback)
+        return callback
+
+    def remove_onchange(self, callback: Callable[[M, Set[str]], None]):
+        self._callbacks.remove(callback)
 
     def flatten(self):
         values = {}
@@ -157,9 +175,12 @@ class ViewModel(object):
 
     def update(self, changes):
         computed_properties = self._get_sorted_computed_properties()
-        old_computed_values = {
-            name: prop.get(self, name) for name, prop in computed_properties
-        }
+        old_computed_values = {}
+        for name, prop in computed_properties:
+            try:
+                old_computed_values[name] = prop.get(self, name)
+            except IgnoreUpdate:
+                old_computed_values[name] = None
 
         old_values = {}
         for key, value in changes.items():
@@ -170,11 +191,14 @@ class ViewModel(object):
         for name, prop in computed_properties:
             if prop.dependencies.intersection(changes.keys()):
                 # If any of the dependencies have changed, recompute the property
-                new_value = prop.get(self, name)
-                if new_value != old_computed_values[name]:
-                    # If the computed property value has changed, update it
-                    old_values[name] = old_computed_values[name]
-                    changes[name] = new_value
+                try:
+                    new_value = prop.get(self, name)
+                    if new_value != old_computed_values[name]:
+                        # If the computed property value has changed, update it
+                        old_values[name] = old_computed_values[name]
+                        changes[name] = new_value
+                except IgnoreUpdate:
+                    pass
 
         self._notify_update(changes)
         return old_values
@@ -184,7 +208,18 @@ class ViewModel(object):
         if not hasattr(self, '_callbacks'):
             super().__setattr__('_callbacks', [])
         for callback in self._callbacks:
-            callback(changes)
+            callback(self, changes)
+
+
+class ViewModelProxy(ViewModel):
+    def __init__(self, source: ViewModel):
+        self._source = source
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._source, name)
+
+    def update(self, changes):
+        return self._source.update(changes)
 
 
 def _get_ast_lambda(idx=0):
@@ -194,7 +229,6 @@ def _get_ast_lambda(idx=0):
     frame = inspect.currentframe().f_back.f_back
     lambda_node = Source.executing(frame).node.args[idx]
     lambda_node = copy.deepcopy(lambda_node)
-    print(lambda_node)
 
     bound_arg_names = set(arg.arg for arg in lambda_node.args.args)
     default_bounds = {}
@@ -208,6 +242,8 @@ def _get_ast_lambda(idx=0):
                     return ast.Constant(frame.f_locals[node.id])
                 elif node.id in frame.f_globals:
                     return ast.Constant(frame.f_globals[node.id])
+                elif node.id in vars(builtins):
+                    return node
                 else:
                     raise ValueError(f"Variable '{node.id}' not found in frame locals or globals.")
             return node
@@ -319,15 +355,13 @@ def _try_invert_callback() -> Callable[[M, T], None]:
     return setter
 
 
-class setter_callback(Generic[M]):
-    def __init__(self, callback: Callable[[M], None]):
-        self.setter_ast = _get_ast_lambda(0)
-        self._callback = callback
-        self.model = None
+class pure:
+    def __init__(self, callback):
+        self.ast_node = _get_ast_lambda(0)
+        self.callback = callback
 
-    def __call__(self):
-        # Call the setter callback with the model and value
-        self._callback(self.model)
+    def __call__(self, *args, **kwargs):
+        return self.callback(*args, **kwargs)
 
 
 class bind(Generic[M, T]):
@@ -365,10 +399,11 @@ class bind(Generic[M, T]):
             # Getter callback
             return self._getter(model)
 
-    def map(self, fn: Callable[[T], Any], fn_ast=None) -> 'bind[M, Any]':
+    def map(self, fn=None, fn_ast=None) -> 'bind[M, Any]':
         """Map the value of the bind to a new value using the provided function."""
         if not isinstance(self, (list, tuple)):
-            fn_ast = _get_ast_lambda(0)
+            if fn_ast is None:
+                fn_ast = _get_ast_lambda(0)
             return bind.map((self,), fn, fn_ast=fn_ast)
         if fn_ast is None:
             fn_ast = _get_ast_lambda(1)

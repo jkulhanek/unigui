@@ -1,6 +1,7 @@
-import gc
-gc.disable()
-# TODO: safe thread and process handling
+import sys
+from functools import partial
+import weakref
+import dataclasses
 import threading
 import dill
 import multiprocessing
@@ -8,11 +9,11 @@ import sys
 from PyQt5 import QtWidgets
 from PyQt5.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QLineEdit, QHBoxLayout, QComboBox, QSlider, QCheckBox
 from PyQt5.QtWidgets import QFormLayout, QSizePolicy, QGroupBox
-from PyQt5 import QtCore, QtGui
+from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtGui import QPixmap, QImage
 from PyQt5.QtCore import Qt
 from . import _components as components
-from ._viewmodel import bind, ViewModel
+from ._viewmodel import bind, ViewModel, ViewModelProxy, computed_property, get_dependencies, IgnoreUpdate
 from ._utils import make_async_throttled_dispatcher
 
 
@@ -64,71 +65,78 @@ _wrappers = {
 }
 
 
+class QtCustomComponent:
+    def __init__(self, gui, model, create_component, *args, **kwargs):
+        self._model = model
+        self._gui = gui
+        self._create_component = create_component
+        self._attached_callbacks = attached_callbacks = []
+        super().__init__(*args, **kwargs)
+        def _delete_attached_callbacks(_=None):
+            # Unbind all bindings
+            while attached_callbacks:
+                model.remove_onchange(attached_callbacks.pop())
+        self.destroyed.connect(_delete_attached_callbacks)
 
-def _bind_onchange(model, binding, callback):
-    if not isinstance(binding, bind):
-        # If not a binding, it is a simple value
-        return
-    old_value = binding(model)
-    def _callback(*args):
-        del args
-        nonlocal old_value
-        new_value = binding(model)
-        if new_value != old_value:
-            callback(model, new_value)
-            old_value = new_value
-    model.onchange(_callback)
+    def _connect_onchange(self, signal, binding):
+        if isinstance(binding, bind) and binding.twoway:
+            def _callback(value):
+                binding(self._model, value)
+            signal.connect(_callback)
 
-
-def _bind_value_and_onchange(model, binding, callback):
-    old_value = binding
-    if isinstance(binding, bind):
-        old_value = binding(model)
-        def _callback(*args):
-            del args
-            nonlocal old_value
-            new_value = binding(model)
-            if new_value != old_value:
-                callback(new_value)
-                old_value = new_value
-        model.onchange(_callback)
-    callback(old_value)
-
-
-def create_button(gui, model, create_component):
-    del create_component  # Unused in this function
-    widget = QPushButton(_bind_evaluate(model, gui.label))
-    widget.setEnabled(not _bind_evaluate(model, gui.disabled))
-    _bind_onchange(model, gui.label, lambda _, v: widget.setText(v))
-    _bind_onchange(model, gui.disabled, lambda _, v: widget.setEnabled(not v))
-    if gui.onclick:
-        def handle_clicked():
-            callback = _bind_evaluate(model, gui.onclick)
-            print(callback)
-            if callback:
-                callback()
-        widget.clicked.connect(handle_clicked)
-    return widget
+    def _bind_value(self, binding, obj, callback, callback_immediately=True):
+        out = None
+        old_value = binding
+        weakself = weakref.ref(obj)
+        if isinstance(binding, bind):
+            old_value = binding(self._model)
+            def _callback(model, *args):
+                self = weakself()
+                if self is None:
+                    return
+                del args
+                nonlocal old_value
+                new_value = binding(model)
+                if new_value != old_value:
+                    callback(self, new_value)
+                    old_value = new_value
+            out = self._model.onchange(_callback)
+            self._attached_callbacks.append(out)
+        if callback_immediately:
+            callback(obj, old_value)
+        return out
 
 
-def create_textbox(gui, model, create_component):
-    del create_component  # Unused in this function
-    widget = QLineEdit(str(_bind_evaluate(model, gui.text)))
-    _bind_onchange(model, gui.text, lambda _, v: widget.setText(str(v)))
-    widget.setEnabled(not _bind_evaluate(model, gui.disabled))
-    _bind_onchange(model, gui.disabled, lambda _, v: widget.setEnabled(not v))
-    # Bind back the value
-    if isinstance(gui.text, bind) and gui.text.twoway:
-        widget.textChanged.connect(lambda text: gui.text(model, text))
-    return widget
-
-
-class QColorEdit(QtWidgets.QLineEdit):
+class Button(QtCustomComponent, QtWidgets.QPushButton):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._bind_value(self._gui.label, self, lambda self, v: self.setText(v))
+        self._bind_value(self._gui.disabled, self, lambda self, v: self.setEnabled(not v))
+        if self._gui.onclick:
+            def handle_clicked():
+                callback = _bind_evaluate(self._model, self._gui.onclick)
+                if callback:
+                    callback()
+            self.clicked.connect(handle_clicked)
 
+
+class TextBox(QtCustomComponent, QtWidgets.QLineEdit):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._bind_value(self._gui.text, self, lambda self, v: self.setText(str(v)))
+        self._bind_value(self._gui.disabled, self, lambda self, v: self.setEnabled(not v))
+        # Bind back the value
+        self._connect_onchange(self.textChanged, self._gui.text)
+
+
+class ColorPicker(QtCustomComponent, QtWidgets.QLineEdit):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._bind_value(self._gui.value, self, lambda self, v: self.setText(v))
+        self._bind_value(self._gui.disabled, self, lambda self, v: self.setEnabled(not v))
         self._color = None
         self.textChanged.connect(self._on_text_changed)
+        self._connect_onchange(self.textChanged, self._gui.value)
 
         # Make readonly and reserve space on the left for the color dot
         self.setReadOnly(True)
@@ -186,90 +194,70 @@ class QColorEdit(QtWidgets.QLineEdit):
         super().mousePressEvent(event)
 
 
-def create_colorpicker(gui, model, create_component):
-    del create_component  # Unused in this function
-    widget = QColorEdit(_bind_evaluate(model, gui.value))
-    _bind_onchange(model, gui.value, lambda _, v: widget.setText(v))
-    widget.setEnabled(not _bind_evaluate(model, gui.disabled))
-    _bind_onchange(model, gui.disabled, lambda _, v: widget.setEnabled(not v))
-    # Bind back the value
-    if isinstance(gui.value, bind) and gui.value.twoway:
-        widget.textChanged.connect(lambda text: gui.value(model, text))
-    return widget
+
+class Label(QtCustomComponent, QtWidgets.QLabel):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._bind_value(self._gui.visible, self, lambda self, v: self.setVisible(bool(v)))
+        self._bind_value(self._gui.text, self, lambda self, v: self.setText(str(v)))
 
 
-
-def create_label(gui, model, create_component):
-    del create_component  # Unused in this function
-    widget = QLabel()
-    _bind_value_and_onchange(model, gui.visible, lambda v: widget.setVisible(bool(v)))
-    _bind_value_and_onchange(model, gui.text, lambda v: widget.setText(str(v)))
-    return widget
-
-
-def create_checkbox(gui, model, create_component):
-    del create_component  # Unused in this function
-    widget = QCheckBox()
-    _bind_value_and_onchange(model, gui.label, lambda v: widget.setText(str(v)))
-    _bind_value_and_onchange(model, gui.checked, lambda v: widget.setChecked(bool(v)))
-    _bind_value_and_onchange(model, gui.disabled, lambda v: widget.setEnabled(not v))
-    if isinstance(gui.checked, bind) and gui.checked.twoway:
-        # Bind back the value
-        widget.toggled.connect(lambda checked: gui.checked(model, checked))
-    return widget
+class CheckBox(QtCustomComponent, QtWidgets.QCheckBox):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._bind_value(self._gui.label, self, lambda self, v: self.setText(str(v)))
+        self._bind_value(self._gui.checked, self, lambda self, v: self.setChecked(bool(v)))
+        self._bind_value(self._gui.disabled, self, lambda self, v: self.setEnabled(not v))
+        self._connect_onchange(self.toggled, self._gui.checked)
 
 
-def create_slider(gui, model, create_component):
-    del create_component  # Unused in this function
-    widget = QSlider(Qt.Horizontal)
-    _bind_value_and_onchange(model, gui.min, lambda v: widget.setMinimum(int(v)))
-    _bind_value_and_onchange(model, gui.max, lambda v: widget.setMaximum(int(v)))
-    _bind_value_and_onchange(model, gui.value, lambda v: widget.setValue(int(v)))
-    _bind_value_and_onchange(model, gui.disabled, lambda v: widget.setEnabled(not v))
-    if isinstance(gui.value, bind) and gui.value.twoway:
-        # Bind back the value
-        widget.valueChanged.connect(lambda value: gui.value(model, value))
-    return widget
+class Slider(QtCustomComponent, QtWidgets.QSlider):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, Qt.Horizontal, **kwargs)
+        self._bind_value(self._gui.min, self, lambda self, v: self.setMinimum(int(v)))
+        self._bind_value(self._gui.max, self, lambda self, v: self.setMaximum(int(v)))
+        self._bind_value(self._gui.value, self, lambda self, v: self.setValue(int(v)))
+        self._bind_value(self._gui.disabled, self, lambda self, v: self.setEnabled(not v))
+        self._connect_onchange(self.valueChanged, self._gui.value)
 
 
-def create_dropdown(gui, model, create_component):
-    del create_component  # Unused in this function
-    widget = QComboBox()
-    widget.setEnabled(not _bind_evaluate(model, gui.disabled))
-    _bind_onchange(model, gui.disabled, lambda _, v: widget.setEnabled(not v))
-    options = _bind_evaluate(model, gui.options)
-    widget.addItems(options)
-    if gui.value:
-        value = _bind_evaluate(model, gui.value)
-        if value in options:
-            widget.setCurrentText(value)
-        _bind_onchange(model, gui.value, lambda _, v: widget.setCurrentText(v))
-        if isinstance(gui.value, bind) and gui.value.twoway:
-            # Bind back the value
-            widget.currentTextChanged.connect(lambda text: gui.value(model, text))
-    return widget
+class Dropdown(QtCustomComponent, QtWidgets.QComboBox):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._bind_value(self._gui.disabled, self, lambda self, v: self.setEnabled(not v))
+        # TODO: observable items
+        options = _bind_evaluate(self._model, self._gui.options)
+        self.addItems(options)
+        if self._gui.value:
+            value = _bind_evaluate(self._model, self._gui.value)
+            if value in options:
+                self.setCurrentText(value)
+            self._bind_value(self._gui.value, self, lambda self, v: self.setCurrentText(v), callback_immediately=False)
+            self._connect_onchange(self.currentTextChanged, self._gui.value)
 
 
-def create_field(gui, model, create_component):
-    widget = QWidget()
-    layout = QHBoxLayout(widget)
-    # Remove the default spacing
-    layout.setContentsMargins(0, 0, 0, 0)
-    label_widget = create_component(components.Label(text=gui.label), model)
-    input_widget = create_component(gui.input, model)
-    layout.addWidget(label_widget)
-    layout.addWidget(input_widget)
-    widget.setLayout(layout)
-    label_widget.setFixedWidth(90)
-    # Let the other widget expand
-    input_widget.setSizePolicy(input_widget.sizePolicy().horizontalPolicy(), 
-                               input_widget.sizePolicy().verticalPolicy())
-    _bind_value_and_onchange(model, gui.visible, lambda v: widget.setVisible(v))
-    widget.hide()
-    return widget
+class Field(QtCustomComponent, QWidget):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._bind_value(self._gui.visible, self, lambda self, v: self.setVisible(bool(v)))
+            # Layout will be created in create_field
+        layout = QHBoxLayout(self)
+        # Remove the default spacing
+        layout.setContentsMargins(0, 0, 0, 0)
+        label_widget = self._create_component(components.Label(text=self._gui.label), self._model)
+        input_widget = self._create_component(self._gui.input, self._model)
+        layout.addWidget(label_widget)
+        layout.addWidget(input_widget)
+        self.setLayout(layout)
+        label_widget.setFixedWidth(90)
+        # Let the other widget expand
+        input_widget.setSizePolicy(input_widget.sizePolicy().horizontalPolicy(), 
+                                   input_widget.sizePolicy().verticalPolicy())
+        self._bind_value(self._gui.visible, self, lambda self, v: self.setVisible(v))
+        self.hide()
 
 
-def _create_panel_layout(gui, model, widget, create_component):
+def _create_panel_layout(gui, model, widget, create_component, bind_value):
     layout = QFormLayout(widget)
     layout.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
     widget.setLayout(layout)
@@ -281,129 +269,147 @@ def _create_panel_layout(gui, model, widget, create_component):
             input_widget = create_component(child.input, model)
             input_widget.setSizePolicy(QSizePolicy.Expanding,
                                        input_widget.sizePolicy().verticalPolicy())
-            _bind_value_and_onchange(model, child.hint, lambda v: input_widget.setToolTip(v))
-            _bind_value_and_onchange(model, child.visible, 
-                                     lambda v, w1=label_widget, w2=input_widget: (w1.setVisible(v), w2.setVisible(v)))
+            bind_value(child.hint, input_widget, lambda w, v: w.setToolTip(v))
+            bind_value(child.visible, input_widget, lambda w, v: w.setVisible(v))
+            bind_value(child.visible, label_widget, lambda w, v: w.setVisible(v))
             layout.addRow(label_widget, input_widget)
         else:
             child_widget = create_component(child, model)
             layout.addRow(child_widget)
-    return widget
 
 
-def create_vertical_stack(gui, model, create_component):
-    widget = QWidget()
-    widget = _create_panel_layout(gui, model, widget, create_component)
-    layout = widget.layout()
-    # Remove the default spacing
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(0)
-    return widget
+class VerticalStack(QtCustomComponent, QWidget):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _create_panel_layout(self._gui, self._model, self, self._create_component, self._bind_value)
+        layout = self.layout()
+        # Remove the default spacing
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
 
-def create_control_panel(gui, model, create_component):
-    widget = QWidget()
-    widget = _create_panel_layout(gui, model, widget, create_component)
-    widget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-    return widget
+class ControlPanel(QtCustomComponent, QWidget):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _create_panel_layout(self._gui, self._model, self, self._create_component, self._bind_value)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 
 
-def create_group(gui, model, create_component):
-    widget = QGroupBox(_bind_evaluate(model, gui.label))
-    _bind_onchange(model, gui.label, lambda _, v: widget.setTitle(v))
-    return _create_panel_layout(gui, model, widget, create_component)
+class Group(QtCustomComponent, QGroupBox):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._bind_value(self._gui.label, self, lambda self, v: self.setTitle(v))
+        _create_panel_layout(self._gui, self._model, self, self._create_component, self._bind_value)
 
 
-def create_horizontal_stack(gui: components.HorizontalStack, model, create_component):
-    widget = QWidget()
-    layout = QHBoxLayout(widget)
-    # Remove the default spacing
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(0)
 
-    sizes = gui.sizes
-    if not sizes:
-        # Create default sizes
-        sizes = [('45ch') if isinstance(x, (components.ControlPanel, components.Tabs)) else ('1fr') for x in gui.children]
+class HorizontalStack(QtCustomComponent, QWidget):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        layout = QHBoxLayout(self)
+        self.setLayout(layout)
 
-    for child, size in zip(gui.children, sizes):
-        child_widget = create_component(child, model)
-        # Apply sizes
-        layout.addWidget(child_widget)
-        if size.endswith('fr'):
-            size_number = int(size[:-2])
-            child_widget.setMinimumWidth(0)  # Allow it to shrink
-            child_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-            layout.setStretchFactor(child_widget, size_number)
-        elif size.endswith('px'):
-            size_number = int(size[:-2])
-            child_widget.setMinimumWidth(size_number)
-            child_widget.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
-            layout.setStretchFactor(child_widget, 0)
-    return widget
+        # Remove the default spacing
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
+        sizes = self._gui.sizes
+        if not sizes:
+            # Create default sizes
+            sizes = [('45ch') if isinstance(x, (components.ControlPanel, components.Tabs)) else ('1fr') for x in self._gui.children]
 
-def create_matplotlib_figure(gui: components.MatplotlibFigure, model, create_component):
-    del create_component
-    # from matplotlib.backends.backend_qtagg import FigureCanvas
-    # from matplotlib.figure import Figure
-
-    rebuild_figure = True
-
-    class Canvas(QLabel):
-        def paintEvent(self, event):
-            nonlocal rebuild_figure
-            painter = QtGui.QPainter(self)
-            try:
-                rect = event.rect()
-                device_pixel_ratio = self.devicePixelRatioF() or 1.0
-                width = rect.width() * device_pixel_ratio
-                height = rect.height() * device_pixel_ratio
-
-                left = rect.left() * device_pixel_ratio
-                top = rect.top() * device_pixel_ratio + height
-                bottom = top - height
-                right = left + width
-                bbox = (left, top, bottom, right)
-                painter.eraseRect(rect)  # clear the widget canvas
-
-                callback = _bind_evaluate(model, gui.render)
-                if callback is not None:
-                    w = self.size().width() * device_pixel_ratio
-                    h = self.size().height() * device_pixel_ratio
-                    dpi = 100 * device_pixel_ratio
-                    winch = w / dpi
-                    hinch = h / dpi
-                    size_inches = (winch, hinch)
-
-                    result = callback.dispatch(((id(self), bbox, size_inches, dpi, rebuild_figure),), {}, wrapper="matplotlib_render_figure")
-
-                    rebuild_figure = False
-                    data, format, shape = result
-                    mv = memoryview(data).cast(format=format, shape=shape)
-                    qimage = QtGui.QImage(mv, shape[1], shape[0], QtGui.QImage.Format.Format_RGBA8888)
-                    qimage.setDevicePixelRatio(device_pixel_ratio)
-                    # set origin using original QT coordinates
-                    origin = QtCore.QPoint(rect.left(), rect.top())
-                    painter.drawImage(origin, qimage)
-            finally:
-                painter.end()
-
-    canvas = Canvas()
-
-    def onchange(v):
-        nonlocal rebuild_figure
-        if v:
-            rebuild_figure = True
-        # Repaint the widget
-        canvas.update()
-
-    _bind_value_and_onchange(model, gui.render, onchange)
-    return canvas
+        for child, size in zip(self._gui.children, sizes):
+            child_widget = self._create_component(child, self._model)
+            # Apply sizes
+            layout.addWidget(child_widget)
+            if size.endswith('fr'):
+                size_number = int(size[:-2])
+                child_widget.setMinimumWidth(0)  # Allow it to shrink
+                child_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+                layout.setStretchFactor(child_widget, size_number)
+            elif size.endswith('px'):
+                size_number = int(size[:-2])
+                child_widget.setMinimumWidth(size_number)
+                child_widget.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+                layout.setStretchFactor(child_widget, 0)
 
 
-def create_image(gui: components.Image, model, create_component):
-    def _get_pixmap(bitmap: components.Bitmap):
+class MatplotlibFigure(QtCustomComponent, QLabel):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._rebuild_figure = True
+
+        def _onchange(self, v):
+            if v:
+                self._rebuild_figure = True
+            # Repaint the widget
+            self.update()
+        self._bind_value(self._gui.render, self, _onchange)
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        try:
+            rect = event.rect()
+            device_pixel_ratio = self.devicePixelRatioF() or 1.0
+            width = rect.width() * device_pixel_ratio
+            height = rect.height() * device_pixel_ratio
+
+            left = rect.left() * device_pixel_ratio
+            top = rect.top() * device_pixel_ratio + height
+            bottom = top - height
+            right = left + width
+            bbox = (left, top, bottom, right)
+            painter.eraseRect(rect)  # clear the widget canvas
+
+            callback = _bind_evaluate(self._model, self._gui.render)
+            if callback is not None:
+                w = self.size().width() * device_pixel_ratio
+                h = self.size().height() * device_pixel_ratio
+                dpi = 100 * device_pixel_ratio
+                winch = w / dpi
+                hinch = h / dpi
+                size_inches = (winch, hinch)
+
+                result = callback.dispatch(((id(self), bbox, size_inches, dpi, self._rebuild_figure),), {}, wrapper="matplotlib_render_figure")
+
+                self._rebuild_figure = False
+                data, format, shape = result
+                mv = memoryview(data).cast(format=format, shape=shape)
+                qimage = QtGui.QImage(mv, shape[1], shape[0], QtGui.QImage.Format.Format_RGBA8888)
+                qimage.setDevicePixelRatio(device_pixel_ratio)
+                # set origin using original QT coordinates
+                origin = QtCore.QPoint(rect.left(), rect.top())
+                painter.drawImage(origin, qimage)
+        finally:
+            painter.end()
+
+
+class Image(QtCustomComponent, QLabel):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setAlignment(Qt.AlignCenter)
+        self._bind_value(self._gui.bitmap, self, Image._update_bitmap)
+
+        self._resize_timer = QtCore.QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.timeout.connect(self._emit_size)
+        self._pending_size = None
+        # Reduce flicker by avoiding background clears between paints
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+
+    def _update_bitmap(self, new_bitmap):
+        # only update if content actually changed
+        new_pixmap = self._get_pixmap(new_bitmap)
+        old = self.pixmap()
+        if old is None or old.cacheKey() != new_pixmap.cacheKey():
+            # Avoid intermediate clears
+            self.setUpdatesEnabled(False)
+            self.setPixmap(new_pixmap)
+            self.setUpdatesEnabled(True)
+            self.update()
+
+    def _get_pixmap(self, bitmap: components.Bitmap):
         w, h = bitmap.get_size()
         mv = bitmap.get_bitmap_rgba_uint8()
         img = QImage(mv, w, h, w * 4, QImage.Format_RGBA8888)
@@ -411,143 +417,129 @@ def create_image(gui: components.Image, model, create_component):
         img._keepalive = (mv, bitmap)
         return QPixmap.fromImage(img)
 
-    class QViewport(QLabel):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self._resize_timer = QtCore.QTimer(self)
-            self._resize_timer.setSingleShot(True)
-            self._resize_timer.timeout.connect(self._emit_size)
-            self._pending_size = None
-            # Reduce flicker by avoiding background clears between paints
-            self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+    def resizeEvent(self, event):
+        # Debounce resize notifications to avoid thrashing the model
+        self._pending_size = (self.width(), self.height())
+        # small delay groups rapid resizes (dragging window)
+        self._resize_timer.start(16)  # ~60 FPS cadence
+        super().resizeEvent(event)
 
-        def resizeEvent(self, event):
-            # Debounce resize notifications to avoid thrashing the model
-            self._pending_size = (self.width(), self.height())
-            # small delay groups rapid resizes (dragging window)
-            self._resize_timer.start(16)  # ~60 FPS cadence
-            super().resizeEvent(event)
+    def _emit_size(self):
+        if isinstance(self._gui.size, bind) and self._gui.size.twoway and self._pending_size:
+            self._gui.size(self._model, self._pending_size)
 
-        def _emit_size(self):
-            if isinstance(gui.size, bind) and gui.size.twoway and self._pending_size:
-                gui.size(model, self._pending_size)
-
-        def sizeHint(self): return QtCore.QSize(0, 0)
-        def minimumSizeHint(self): return QtCore.QSize(0, 0)
-
-    widget = QViewport()
-    widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-    widget.setAlignment(Qt.AlignCenter)
-
-    # initial pixmap
-    bitmap = _bind_evaluate(model, gui.bitmap)
-    pixmap = _get_pixmap(bitmap)
-    widget.setPixmap(pixmap)
-
-    def update_bitmap(model, new_bitmap):
-        # only update if content actually changed
-        new_pixmap = _get_pixmap(new_bitmap)
-        old = widget.pixmap()
-        if old is None or old.cacheKey() != new_pixmap.cacheKey():
-            # Avoid intermediate clears
-            widget.setUpdatesEnabled(False)
-            widget.setPixmap(new_pixmap)
-            widget.setUpdatesEnabled(True)
-            widget.update()
-
-    _bind_onchange(model, gui.bitmap, update_bitmap)
-    return widget
+    def sizeHint(self): return QtCore.QSize(0, 0)
+    def minimumSizeHint(self): return QtCore.QSize(0, 0)
 
 
-def create_sidebar_layout(gui, model, create_component):
-    window = QtWidgets.QMainWindow()
-    widget = QWidget()
-    layout = QHBoxLayout(widget)
-    widget.setLayout(layout)
+class Tabs(QtCustomComponent, QWidget):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.layout = QHBoxLayout(self)
+        self.setLayout(self.layout)
 
-    # Remove the default spacing
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(0)
+        tab_widget = QtWidgets.QTabWidget()
+        for i, child in enumerate(self._gui.children):
+            assert isinstance(child, components.Tab), "Tabs can only contain Tab components"
+            child_widget = self._create_component(components.ControlPanel(children=child.children), self._model)
+            child_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            tab_widget.addTab(child_widget, _bind_evaluate(self._model, child.label))
+            self._bind_value(child.label, tab_widget, lambda w, v, i=i: w.setTabText(i, v))
 
-    sidebar_widget = create_component(gui.sidebar, model)
-    main_widget = create_component(gui.main, model)
-
-    # Add the sidebar and main widgets to the layout
-    layout.addWidget(main_widget)
-    layout.addWidget(sidebar_widget)
-
-    # Set stretch factors to give sidebar a fixed size and main a flexible size
-    layout.setStretchFactor(main_widget, 1)
-    layout.setStretchFactor(sidebar_widget, 0)
-
-    # Set starting size of main widget to be roughly 70% of the total width
-    sidebar_widget.setMinimumWidth(200)  # Fixed width for sidebar
-    main_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-    if gui.menu:
-        # Create a menu bar if specified
-        menubar = QtWidgets.QMenuBar(window)
-        for item in gui.menu:
-            menu = menubar.addMenu(item.label)
-            _bind_onchange(model, item.label, lambda _, v, m=menu: m.setTitle(v))
-            def menu_triggered(action_bind):
-                callback = _bind_evaluate(model, action_bind)
-                if callable(callback):
-                    callback()
-            menu.triggered.connect(lambda _, action_bind=item.action: menu_triggered(action_bind))
-            if item.disabled:
-                menu.setEnabled(_bind_evaluate(model, item.disabled))
-            _bind_onchange(model, item.disabled, lambda _, v: menu.setEnabled(not v))
-
-        menubar.setNativeMenuBar(False)
-        window.setMenuBar(menubar)
-
-    window.setWindowTitle(_bind_evaluate(model, gui.title) or "")
-    _bind_onchange(model, gui.title, lambda _, v: window.setWindowTitle(v or ""))
-    window.resize(800, 600)
-    window.setCentralWidget(widget)
-    return window
+        self._bind_value(self._gui.selected, tab_widget, lambda w, v: w.setCurrentIndex(v))
+        self._connect_onchange(tab_widget.currentChanged, self._gui.selected)
+        self.layout.addWidget(tab_widget)
 
 
-def create_tabs(gui, model, create_component):
-    widget = QWidget()
-    layout = QHBoxLayout(widget)
-    widget.setLayout(layout)
+def map_all_bindings(gui, func):
+    if not isinstance(gui, components.Component):
+        return gui
+    changes = {}
+    for field in dataclasses.fields(gui):
+        value = getattr(gui, field.name)
+        if isinstance(value, bind):
+            changes[field.name] = func(value)
+        elif isinstance(value, (tuple, list)):
+            changes[field.name] = type(value)(map_all_bindings(x, func) for x in value)
+        elif isinstance(value, components.Component):
+            changes[field.name] = map_all_bindings(value, func)
+    return dataclasses.replace(gui, **changes)
 
-    tab_widget = QtWidgets.QTabWidget()
-    for child in gui.children:
-        assert isinstance(child, components.Tab), "Tabs can only contain Tab components"
-        child_widget = create_component(components.ControlPanel(children=child.children), model)
-        child_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        tab_widget.addTab(child_widget, _bind_evaluate(model, child.label))
-        _bind_onchange(model, child.label, lambda _, v, w=tab_widget: w.setTabText(w.indexOf(child_widget), v))
 
-    tab_widget.setCurrentIndex(_bind_evaluate(model, gui.selected))
-    _bind_onchange(model, gui.selected, lambda _, v: tab_widget.setCurrentIndex(v))
-    if isinstance(gui.selected, bind) and gui.selected.twoway:
-        tab_widget.currentChanged.connect(lambda index: gui.selected(model, index))
-    layout.addWidget(tab_widget)
-    return widget
+def make_viewmodel_item_proxy(model, items_binding, index):
+    class Proxy(ViewModelProxy):
+        dependencies = get_dependencies(items_binding.getter_ast)
+        def _getter(model):
+            try:
+                return items_binding(model)[index]
+            except IndexError:
+                raise IgnoreUpdate
+        item = computed_property(_getter, dependencies=('items',))
+        
+        def update(self, changes):
+            if "item" in changes:
+                items = list(items_binding(model))
+                items[index] = changes["item"]
+                if items_binding._setter:
+                    items_binding._setter(model, items)
+                changes.pop("item", None)
+            if changes:
+                super().update(changes)
+    return Proxy(model)
+
+
+class Repeater(QWidget):
+    def __init__(self, gui, model, create_component):
+        super().__init__()
+        self._gui = gui
+        self._model = model
+        self._create_component = create_component
+        self.layout = QtWidgets.QVBoxLayout(self)
+        self.setLayout(self.layout)
+        self.item_widgets = []
+        model.onchange(self._on_model_change)
+        self._update_items()
+
+    def _on_model_change(self, changes):
+        if 'items' in changes:
+            self._update_items()
+
+    def _update_items(self):
+        items = _bind_evaluate(self._model, self._gui.items)
+
+        # Remove widgets
+        while len(self.item_widgets) < len(items):
+            i = len(self.item_widgets)
+            widget = self._create_component(self._gui.template, make_viewmodel_item_proxy(self._model, self._gui.items, i))
+            widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            self.layout.addWidget(widget)
+            self.item_widgets.append(widget)
+
+        while len(items) < len(self.item_widgets):
+            w = self.item_widgets.pop()
+            self.layout.removeWidget(w)
+            w.setParent(None)
+            w.deleteLater()
 
 
 class PyQtGuiMain:
     _component_handlers = {
-        components.Button: create_button,
-        components.TextBox: create_textbox,
-        components.ColorPicker: create_colorpicker,  
-        components.Label: create_label,
-        components.CheckBox: create_checkbox,
-        components.Slider: create_slider,
-        components.Dropdown: create_dropdown,
-        components.Field: create_field,
-        components.ControlPanel: create_control_panel,
-        components.Group: create_group,
-        components.HorizontalStack: create_horizontal_stack,
-        components.VerticalStack: create_vertical_stack,
-        components.Image: create_image,
-        components.SidebarLayout: create_sidebar_layout,
-        components.MatplotlibFigure: create_matplotlib_figure,
-        components.Tabs: create_tabs,
+        components.Button: Button,
+        components.TextBox: TextBox,
+        components.ColorPicker: ColorPicker,  
+        components.Label: Label,
+        components.CheckBox: CheckBox,
+        components.Slider: Slider,
+        components.Dropdown: Dropdown,
+        components.Field: Field,
+        components.ControlPanel: ControlPanel,
+        components.Group: Group,
+        components.HorizontalStack: HorizontalStack,
+        components.VerticalStack: VerticalStack,
+        components.Image: Image,
+        components.MatplotlibFigure: MatplotlibFigure,
+        components.Tabs: Tabs,
+        components.Repeater: Repeater,
     }
 
     @classmethod
@@ -691,10 +683,11 @@ class PyQtGui(PyQtGuiMain):
         self._thread = None
         self._in_queue = None
         self._out_queue = None
+        self._exit_condition = None
         model.onchange(self._on_model_change_local)
         self._disable_changes = None
 
-    def _on_model_change_local(self, changes):
+    def _on_model_change_local(self, _, changes):
         # Handle model changes if needed
         if self._in_queue is not None and changes != self._disable_changes:
             changes = changes.copy()
@@ -742,7 +735,7 @@ class PyQtGui(PyQtGuiMain):
         reply_multiplexer = QueueSingleItemMultiplexer(reply_queue)
         reply_multiplexer.start()
 
-        def on_model_change(*args):
+        def on_model_change(_, *args):
             if on_model_change_disabled:
                 return
             cls._on_model_change_remote(out_queue, *args)
@@ -772,6 +765,9 @@ class PyQtGui(PyQtGuiMain):
         widget = cls.create_component(spec, model)
         widget.show()
         widget.resize(800, 600)
+        def close(_=None):
+            out_queue.put(("close", None, (), {}))
+        widget.destroyed.connect(close)
         update_model_thread.start()
         app.exec()
 
@@ -813,10 +809,23 @@ class PyQtGui(PyQtGuiMain):
                         self._reply_queue.put((thread, (result, None)))
                     except Exception as e:
                         self._reply_queue.put((thread, (None, Exception(f"Error in callback {id}: {e}"))))
+                elif call_type == "close":
+                    # TODO: handle this better
+                    if self._exit_condition is not None:
+                        with self._exit_condition:
+                            self._exit_condition.notify_all()
+                    else:
+                        import os, signal
+                        os.kill(os.getpid(), signal.SIGINT)
                 else:
                     raise ValueError(f"Unknown message type: {call_type}")
             except multiprocessing.queues.Empty:
                 continue
+
+    def run(self):
+        self._exit_condition = threading.Condition()
+        with self._exit_condition:
+            self._exit_condition.wait()
 
     def __enter__(self):
         if self._thread is not None:
@@ -851,6 +860,10 @@ class PyQtGui(PyQtGuiMain):
             self._thread.wait()
         self._in_queue = None
         self._out_queue = None
+        if hasattr(self, "_exit_condition"):
+            with self._exit_condition:
+                self._exit_condition.notify_all()
+            self._exit_condition = None
 
 
 # Validate all components are handled

@@ -1,13 +1,11 @@
+from typing import Callable
 import copy
 import argparse
-import dataclasses
 from contextlib import ExitStack
-from functools import partial
-from typing import Callable, Any
 import sys, os
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from unigui._viewmodel import ViewModel, bind, setter_callback, computed_property, function_dependencies
-from unigui._components import Button, ControlPanel, Group, Label, CheckBox, Dropdown, Field, Slider, TextBox, SidebarLayout, Image, frozendict, VerticalStack, HorizontalStack
+from unigui._viewmodel import ViewModel, bind, computed_property, pure
+from unigui._components import Button, ControlPanel, Group, Label, CheckBox, Dropdown, Field, Slider, TextBox, Image, HorizontalStack
 from unigui import _components as components
 
 
@@ -21,7 +19,8 @@ class CustomVM(ViewModel):
     size: tuple[int, int] = (100, 100)
     selected_tab: int = 1
 
-    def test(self):
+    @staticmethod
+    def test(_):
         print("test method called")
 
     @computed_property(dependencies=("size", "selected_tab"), asynchronous=True)
@@ -60,7 +59,7 @@ if __name__ == "__main__":
                     label=bind(lambda x: x.text),
                     children=[
                         Label(text=bind(lambda x: f'{x.text}: {x.number}, {x.checked}')),
-                        Button(label=bind(lambda x: x.text), disabled=False, onclick=lambda: print("first clicked!")),
+                        Button(label=bind(lambda x: x.text), disabled=False, onclick=pure(lambda _: print("first clicked!"))),
                         CheckBox(checked=True, disabled=False),
                         CheckBox(checked=bind(lambda x: x.checked, True), disabled=False),
                     ]
@@ -99,19 +98,19 @@ if __name__ == "__main__":
             ]),
             components.Tab(label="Tab 2", children=[
                 Label(text="This is the second tab"),
-                Button(label="Click Me", onclick=lambda: print("Button in Tab 2 clicked!")),
+                Button(label="Click Me", onclick=pure(lambda _: print("Button in Tab 2 clicked!"))),
             ]),
         ]),
     ])
 
     model.text = "test passed"
-    model.onclick = lambda: print("Button clicked!")
+    model.onclick = pure(lambda m: print(f"Button clicked sub: {m.sub}!"))
     # model.onclick = setter_callback(lambda x: setattr(x, 'text', "Button clicked!"))
 
     with ExitStack() as stack:
         if args.backend == "viser":
             from unigui._viser import ViserGui
-            gui = stack.enter_context(ViserGui(spec, lambda: copy.deepcopy(model)))
+            gui = stack.enter_context(ViserGui(spec, lambda: model))
         elif args.backend == "qt":
             from unigui._qt import PyQtGui
             gui = stack.enter_context(PyQtGui(spec, model))
@@ -140,4 +139,3 @@ if __name__ == "__main__":
             model.selected_tab = _ % 2
             # model.onclick = lambda: print("Button clicked " + str(_))
             # model.onclick = setter_callback(lambda x: setattr(x, 'text', "Button clicked passed!"))
-            print(model.number)

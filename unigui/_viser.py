@@ -1,11 +1,33 @@
+import time
 from functools import partial
 import threading
 import viser
 import numpy as np
 
-from ._viewmodel import bind
+from ._viewmodel import bind, ViewModelProxy, computed_property, IgnoreUpdate, get_dependencies
 from ._utils import make_sync_throttled_dispatcher
 from . import _components as components
+
+
+class SimpleContainer:
+    def __init__(self, children):
+        self._children = children
+        self._visible = True
+
+    @property
+    def visible(self):
+        return self._visible
+
+    @visible.setter
+    def visible(self, value):
+        self._visible = value
+        for child in self._children:
+            child.visible = value
+
+    def remove(self):
+        while self._children:
+            child = self._children.pop()
+            child.remove()
 
 
 def _bind_evaluate(model, binding):
@@ -52,6 +74,28 @@ def _get_field_visible_binding(gui_visible, field_gui):
     bind.map((gui_visible, field_gui.visible), lambda v1, v2: v1 and v2)
 
 
+def make_viewmodel_item_proxy(model, items_binding, index):
+    class Proxy(ViewModelProxy):
+        dependencies = get_dependencies(items_binding.getter_ast)
+        def _getter(model):
+            try:
+                return items_binding(model)[index]
+            except IndexError:
+                raise IgnoreUpdate
+        item = computed_property(_getter, dependencies=('items',))
+        
+        def update(self, changes):
+            if "item" in changes:
+                items = list(items_binding(model))
+                items[index] = changes["item"]
+                if items_binding._setter:
+                    items_binding._setter(model, items)
+                changes.pop("item", None)
+            if changes:
+                super().update(changes)
+    return Proxy(model)
+
+
 class ViserGui:
     _component_handlers = {
         components.Button: lambda self: self.create_button,
@@ -65,6 +109,9 @@ class ViserGui:
         components.ControlPanel: lambda self: self.create_control_panel,
         components.Group: lambda self: self.create_group,
         components.Tabs: lambda self: self.create_tabs,
+        components.Repeater: lambda self: self.create_repeater,
+        components.HorizontalStack: lambda self: self.create_control_panel,
+        components.VerticalStack: lambda self: self.create_control_panel,
     }
 
     @classmethod
@@ -92,8 +139,9 @@ class ViserGui:
             assert len(main_all) <= 1, "HorizontalStack should have at most 1 main component"
             main_gui = main_all[0] if main_all else None
             control_panel_gui = controls_all[0] if controls_all else None
+            children = []
             if control_panel_gui is not None:
-                self.create_component(handle, control_panel_gui, model)
+                children.append(self.create_component(handle, control_panel_gui, model))
             if main_gui is not None:
                 if isinstance(main_gui, components.MatplotlibFigure):
                     dispatch = make_sync_throttled_dispatcher()
@@ -103,19 +151,15 @@ class ViserGui:
                         del args, kwargs
                         import matplotlib.figure
                         import matplotlib.backends.backend_agg as backend_agg
-                        """Render the Matplotlib figure."""
 
-                        import time
-                        start = time.time()
                         with matplotlib.rc_context():
-                            print(threading.get_ident(), "Rendering Matplotlib figure")
                             render_fn = _bind_evaluate(model, main_gui.render)
                             figure = None
                             if main_gui.render in figure_cache and figure_cache[main_gui.render][0] is render_fn:
                                 figure = figure_cache.get(main_gui.render)[1]
                                 figure.clear()
                             if render_fn:
-                                figure = render_fn(figure)
+                                figure = render_fn(model, figure)
                                 figure_cache[main_gui.render] = (render_fn, figure)
                             else:
                                 figure = matplotlib.figure.Figure()
@@ -125,13 +169,10 @@ class ViserGui:
                             h = handle.camera.image_height / self.dpr
                             canvas.figure.set_size_inches(w / dpi, h / dpi, forward=True)
                             canvas.figure.set_dpi(dpi)
-                            start_time = time.time()
                             canvas.draw()
-                            print(time.time() - start_time, "seconds to draw figure", (w,h), dpi)
                             mv = canvas.buffer_rgba()
                             array = np.frombuffer(mv, dtype=np.uint8).reshape(mv.shape)
                             handle.set_background_image(array)
-                        print(time.time() - start, w, h, dpi)
 
                     # MatplotlibFigure is a special case, handled by the server
                     dispatch(render)
@@ -159,6 +200,7 @@ class ViserGui:
                                 prev_size = size
                 else:
                     raise TypeError(f"Unsupported main GUI type {type(main_gui)}")
+            return SimpleContainer(children)
         else:
             return self.create_component(handle, gui, model)
 
@@ -187,7 +229,7 @@ class ViserGui:
                 del args, kwargs
                 callback = _bind_evaluate(model, gui.onclick)
                 if callback:
-                    callback()
+                    callback(model)
             widget.on_click(handle_clicked)
         return widget
 
@@ -284,6 +326,38 @@ class ViserGui:
             widget.on_update(onchange)
         return widget
 
+    def create_repeater(self, handle, gui, model):
+        children = []
+        # base_order = viser._gui_api._global_order_counter
+        current_order = viser._gui_api._global_order_counter
+        viser._gui_api._global_order_counter += 5000
+        container_id = handle._get_container_uuid()
+
+        def update_items(_, v):
+            nonlocal current_order
+            del v
+            items = _bind_evaluate(model, gui.items) or []
+            backup_container_id = handle._get_container_uuid()
+            backup_counter = viser._gui_api._global_order_counter
+            try:
+                viser._gui_api._global_order_counter = current_order
+                handle._set_container_uuid(container_id)
+                for index, _ in enumerate(items):
+                    if index < len(children):
+                        children[index].visible = True
+                    else:
+                            item_model = make_viewmodel_item_proxy(model, gui.items, index)
+                            component = self.create_component(handle, gui.template, item_model)
+                            children.append(component)
+                for i in range(len(items), len(children)):
+                    children[i].visible = False
+            finally:
+                current_order = viser._gui_api._global_order_counter
+                viser._gui_api._global_order_counter = backup_counter
+                handle._set_container_uuid(backup_container_id)
+        _bind_onchange(model, gui.items, update_items, apply=True)
+        return SimpleContainer(children)
+
     def create_slider(self, handle, gui, model, field_gui=None):
         widget = handle.add_gui_slider(
             min=_bind_evaluate(model, gui.min),
@@ -344,20 +418,32 @@ class ViserGui:
         return widget
 
     def create_field(self, handle, gui, model):
-        handler = self._component_handlers.get(type(gui.input))
+        gui_input = gui.input
+        # Replace HStack of slider and textbox with simple slider
+        if (
+            isinstance(gui_input, components.HorizontalStack) and
+            len(gui_input.children) == 2 and
+            isinstance(gui_input.children[0], components.Slider) and
+            isinstance(gui_input.children[1], components.TextBox) and
+            gui_input.children[0].value == gui_input.children[1].text
+        ):
+            gui_input = gui_input.children[0]
+
+        handler = self._component_handlers.get(type(gui_input))
         if handler:
-            return handler(self)(handle, gui.input, model, gui)
+            return handler(self)(handle, gui_input, model, gui)
         else:
             raise TypeError(f"Unsupported GUI type {type(gui.input)}")
 
     def create_control_panel(self, handle, gui, model):
+        children = []
         for child in gui.children:
             if isinstance(child, components.Field):
                 # Fields are handled by create_field
-                self.create_field(handle, child, model)
+                children.append(self.create_field(handle, child, model))
             else:
-                self.create_component(handle, child, model)
-        return None
+                children.append(self.create_component(handle, child, model))
+        return SimpleContainer(children)
 
     def create_group(self, handle, gui, model):
         widget = handle.add_gui_folder(
@@ -391,6 +477,10 @@ class ViserGui:
 
         print("http://localhost:8080")
         return self
+
+    def run(self):
+        while True:
+            time.sleep(1)
 
     def __exit__(self, exc_type, exc_value, traceback):
         del exc_type, exc_value, traceback

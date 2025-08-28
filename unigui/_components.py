@@ -164,6 +164,11 @@ class Tabs(Component):
     selected: Bindable[int] = 0
 
 
+@dataclasses.dataclass(eq=True, frozen=True)
+class Repeater(Component):
+    template: Component
+    items: Bindable[List[Any]] = dataclasses.field(default_factory=list)
+
 
 class frozendict(Mapping):
     def __init__(self, *args, **kwargs):
