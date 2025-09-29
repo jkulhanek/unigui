@@ -28,7 +28,6 @@ from .._utils import make_sync_throttled_dispatcher
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
-_JS_MODEL_NAME = "window.model"
 
 
 def _render_matplotlib_figure_wrapper(fn, cache):
@@ -90,10 +89,56 @@ class JSString(ast.AST):
 
 
 
-def to_js(node, names=()):
-    if isinstance(node, ast.Lambda):
+def to_js(node, names=None, function_context=False):
+    names = names or []
+    if function_context and isinstance(node, ast.If):
+        if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If):
+            raise NotImplementedError("elif is not supported in function context")
+        if len(node.orelse) > 1:
+            raise NotImplementedError("else is not supported in function context")
+        test = to_js(node.test, names)
+        body = '\n'.join(to_js(stmt, names, function_context=True) for stmt in node.body)
+        return f'if ({test}) {{\n{body}\n}}'
+    if function_context and isinstance(node, ast.Expr):
+        return to_js(node.value, names, function_context=True) + ';'
+    if function_context and isinstance(node, ast.Assign):
+        last_value = to_js(node.value, names)
+        out = []
+        for target_node in node.targets:
+            if isinstance(target_node, ast.Name):
+                target = target_node.id
+                if target in names:
+                    out.append(f'{target}={last_value};')
+                else:
+                    out.append(f'let {target}={to_js(node.value, names)};')
+                    names.append(target)
+            elif isinstance(target_node, ast.Tuple):
+                targets = []
+                for elt in target_node.elts:
+                    if not isinstance(elt, ast.Name):
+                        raise NotImplementedError("Only simple variable assignments are supported in function context")
+                    targets.append(elt.id)
+                    if elt.id not in names:
+                        names.append(elt.id)
+                target = ','.join(targets)
+                out.append(f'let [{target}]={last_value};')
+                names.extend(targets)
+            else:
+                raise NotImplementedError("Only simple variable assignments are supported in function context")
+            last_value = target
+        return "\n".join(out)
+
+    if isinstance(node, ast.FunctionDef):
         args = ','.join(arg.arg for arg in node.args.args)
-        names = names + tuple(arg.arg for arg in node.args.args)
+        names = names + [arg.arg for arg in node.args.args]
+        body = []
+        for stmt in node.body:
+            body.append(to_js(stmt, names, function_context=True))
+        body = '\n'.join(body)
+        return f'function {node.name}({args}){{\n{body}\n}}'
+    elif isinstance(node, ast.Lambda):
+        args = ','.join(arg.arg for arg in node.args.args)
+        names = names + [arg.arg for arg in node.args.args]
         return f'({args})=>({to_js(node.body, names)})'
     elif isinstance(node, JSString):
         return node.string
@@ -103,6 +148,14 @@ def to_js(node, names=()):
         # Only some functions will be supported here
         if isinstance(node.func, ast.Name) and node.func.id == "print" and len(node.args) == 1:
             return f"console.log({to_js(node.args[0], names)})"
+        if isinstance(node.func, ast.Name) and node.func.id in ("max", "min") and len(node.args) == 2:
+            return f"Math.{node.func.id}({to_js(node.args[0], names)}, {to_js(node.args[1], names)})"
+        if isinstance(node.func, ast.Name) and node.func.id == "int" and len(node.args) == 1:
+            return f"Math.trunc({to_js(node.args[0], names)})"
+        if isinstance(node.func, ast.Name) and node.func.id == "float" and len(node.args) == 1:
+            return to_js(node.args[0], names)
+        if isinstance(node.func, ast.Name) and node.func.id == "len" and len(node.args) == 1:
+            return f"({to_js(node.args[0], names)}).length"
         if isinstance(node.func, ast.Name) and node.func.id == "setattr" and isinstance(node.args[1], ast.Constant):
             if len(node.args) != 3:
                 raise ValueError("setattr requires exactly 3 arguments")
@@ -111,16 +164,28 @@ def to_js(node, names=()):
             value = to_js(node.args[2], names)
             return f'{obj}.{attr}={value}'
         else:
-            raise NotImplementedError(f"Unsupported function call: {ast.dump(node)}")
+            function = to_js(node.func, names, function_context=function_context)
+            args = ','.join(to_js(arg, names) for arg in node.args)
+            if node.keywords:
+                raise NotImplementedError("Keyword arguments and *args/**kwargs are not supported")
+            return f'{function}({args})'
+    elif isinstance(node, ast.List):
+        elts = ','.join(to_js(elt, names) for elt in node.elts)
+        return f'[{elts}]'
     elif isinstance(node, ast.Name):
         if node.id in names:
             return node.id
         raise NameError(f"Name '{node.id}' is not defined in the current context.")
     elif isinstance(node, ast.UnaryOp):
+        operand = to_js(node.operand, names)
         if isinstance(node.op, ast.Not):
-            return f'!({to_js(node.operand, names)})'
+            return f'!({operand})'
+        elif isinstance(node.op, ast.USub):
+            return f'-({operand})'
+        elif isinstance(node.op, ast.UAdd):
+            return f'+({operand})'
         else:
-            raise TypeError(f"Unsupported unary operation: {ast.dump(node)}")
+            raise TypeError(f"Unsupported unary operator: {ast.dump(node.op)}")
     elif isinstance(node, ast.JoinedStr):
         parts = ["''"]
         for value in node.values:
@@ -151,10 +216,30 @@ def to_js(node, names=()):
             return f'{left}>={right}'
         else:
             raise TypeError(f"Unsupported comparison operator: {ast.dump(op)}")
+    elif isinstance(node, ast.BinOp):
+        left = to_js(node.left, names)
+        right = to_js(node.right, names)
+        if isinstance(node.op, ast.Add):
+            return f'({left})+({right})'
+        elif isinstance(node.op, ast.Sub):
+            return f'({left})-({right})'
+        elif isinstance(node.op, ast.Mult):
+            return f'({left})*({right})'
+        elif isinstance(node.op, ast.Div):
+            return f'({left})/({right})'
+        elif isinstance(node.op, ast.Mod):
+            return f'({left})%({right})'
+        elif isinstance(node.op, ast.Pow):
+            return f'Math.pow({left}, {right})'
+        elif isinstance(node.op, ast.BitOr):
+            return f'({left})|({right})'
+        else:
+            raise TypeError(f"Unsupported binary operator: {ast.dump(node.op)}")
     elif isinstance(node, ast.Attribute):
         value = to_js(node.value, names)
         return f'{value}.{node.attr}'
     else:
+        print(ast.dump(node))
         raise TypeError(f"Failed to convert AST to JS: {node!r}")
 
 
@@ -415,6 +500,16 @@ def create_matplotlib_figure(gui, model, create_component, map_value):
     return f'<img class="image"{attrs_string}/>'
 
 
+def create_viewport_3D(gui, model, create_component, map_value):
+    component_name = type(gui).__name__
+    attrs_string = _make_attrs_string(model, map_value, {
+        "render_Viewport3D": gui.render,
+        "style": "object-fit:fill;width: 100%",
+        "data-component": component_name,
+    })
+    return f'<canvas class="viewport-3D"{attrs_string}/>'
+
+
 def create_tabs(gui, model, create_component, map_value):
     component_name = type(gui).__name__
     html = f'<div class="tabs" data-component="{component_name}">'
@@ -538,6 +633,7 @@ def _make_index_html(spec, model, client_id, map_value):
         components.MatplotlibFigure: create_matplotlib_figure,
         components.Tabs: create_tabs,
         components.Repeater: create_repeater,
+        components.Viewport3D: create_viewport_3D,
     }
 
     def create_component(gui, model, map_value):
@@ -608,6 +704,7 @@ class LocalRequestHandler:
     def _map_value(self, model, value):
         if isinstance(value, pure):
             vstr = to_js(value.ast_node)
+            print(vstr)
         elif callable(value):
             value_bound = partial(value, model)
             if id(value) not in self._callbacks:

@@ -153,6 +153,11 @@ class MatplotlibFigure(Component):
 
 
 @dataclasses.dataclass(eq=True, frozen=True)
+class Viewport3D(Component):
+    render: Bindable[Callable]
+
+
+@dataclasses.dataclass(eq=True, frozen=True)
 class Tab:
     label: Bindable[str]
     children: List[Component] = dataclasses.field(default_factory=list)

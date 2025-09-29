@@ -39,7 +39,9 @@ def function_dependencies(dependencies=None, **kwargs):
             _dependencies = get_dependencies(function_ast)
         else:
             _dependencies = set(dependencies)
-        return computed_property(lambda _: partial(fn), dependencies=_dependencies, **kwargs)
+        prop = computed_property(lambda _: fn, dependencies=_dependencies, **kwargs)
+        prop.has_changed = lambda value, old_value: True
+        return prop
     return wrap
 
 
@@ -77,6 +79,9 @@ class computed_property(Generic[M, T]):
     def __set__(self, instance: M, value: T):
         raise AttributeError("Cannot set a computed property")
 
+    def has_changed(self, value, old_value):
+        return value != old_value
+
     def get(self, instance: M, name: Optional[str] = None) -> T:
         new_request = tuple((name, getattr(instance, name)) for name in self.dependencies)
         if self._cache is None or new_request != self._cache[0]:
@@ -93,7 +98,7 @@ class computed_property(Generic[M, T]):
                 def _recompute():
                     value = self.getter(instance)
                     self._cache = (new_request, value)
-                    if value != output:
+                    if self.has_changed(value, output):
                         instance._notify_update({name: value})
                 self._dispatcher(_recompute)
         else:
@@ -193,7 +198,7 @@ class ViewModel(object):
                 # If any of the dependencies have changed, recompute the property
                 try:
                     new_value = prop.get(self, name)
-                    if new_value != old_computed_values[name]:
+                    if prop.has_changed(new_value, old_computed_values[name]):
                         # If the computed property value has changed, update it
                         old_values[name] = old_computed_values[name]
                         changes[name] = new_value
@@ -222,49 +227,134 @@ class ViewModelProxy(ViewModel):
         return self._source.update(changes)
 
 
-def _get_ast_lambda(idx=0):
+def _ast_bind_method_calls(node_ast, class_ast):
     # First we get the calling frame to inspect the function signature
-    import inspect
-    from executing import Source
-    frame = inspect.currentframe().f_back.f_back
-    lambda_node = Source.executing(frame).node.args[idx]
-    lambda_node = copy.deepcopy(lambda_node)
+    self_name = node_ast.args.args[0].arg
+    print(self_name)
+    node_ast = copy.deepcopy(node_ast)
+    class Transformer(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id not in bound_arg_names:
+                # Replace 'self' with the first argument of the function
+                if node.id in default_bounds:
+                    return default_bounds[node.id]
+                elif node.id in f_locals:
+                    return ast.Constant(f_locals[node.id])
+                elif node.id in f_globals:
+                    return ast.Constant(f_globals[node.id])
+                elif node.id in vars(builtins):
+                    return node
+                else:
+                    raise ValueError(f"Variable '{node.id}' not found in frame locals or globals.")
+            elif isinstance(node.ctx, ast.Store) and node.id not in bound_arg_names:
+                # This is a variable assignment, we need to add it to the bound arguments
+                bound_arg_names.add(node.id)
+            return node
+    if isinstance(node_ast, ast.Lambda):
+        default_bounds = {
+            name.arg: Transformer().visit(value) for name, value in zip(node_ast.args.args[-len(node_ast.args.defaults):], node_ast.args.defaults)
+        }
+        for k in default_bounds:
+            bound_arg_names.remove(k)
+    node_ast = Transformer().visit(node_ast)
+    if isinstance(node_ast, ast.Lambda):
+        # Remove arguments with defaults
+        node_ast.args = ast.arguments(
+            args=[arg for arg in node_ast.args.args if arg.arg in bound_arg_names],
+            kwargs={},
+            posonlyargs=[],
+            kwonlyargs=[],
+            kw_defaults=[],
+            defaults=[],
+        )
+    return node_ast
 
-    bound_arg_names = set(arg.arg for arg in lambda_node.args.args)
+
+def _ast_simplify_pure(node_ast, f_locals, f_globals):
+    # First we get the calling frame to inspect the function signature
+    functions = {}
+    node_ast = copy.deepcopy(node_ast)
+    bound_arg_names = set(arg.arg for arg in node_ast.args.args)
     default_bounds = {}
     class Transformer(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id not in bound_arg_names:
+                # Make function calls inline
+                if node.func.id in default_bounds:
+                    func = default_bounds[node.func.id]
+                elif node.func.id in f_locals:
+                    func = f_locals[node.func.id]
+                elif node.func.id in f_globals:
+                    func = f_globals[node.func.id]
+                elif node.func.id in vars(builtins):
+                    return node
+                else:
+                    raise ValueError(f"Function '{node.func.id}' not found in frame locals or globals.")
+                if not callable(func):
+                    raise ValueError(f"Function '{node.func.id}' is not callable.")
+                assert isinstance(func, pure), "Only pure functions can be inlined"
+                default_bounds[node.func.id] = ast.Name(id=node.func.id, ctx=ast.Load())
+                functions[node.func.id] = func.ast_node
+                assert not isinstance(node_ast, ast.Lambda), "Cannot inline functions inside lambdas"
+            return super().generic_visit(node)
+
         def visit_Name(self, node: ast.Name):
             if isinstance(node.ctx, ast.Load) and node.id not in bound_arg_names:
                 # Replace 'self' with the first argument of the function
                 if node.id in default_bounds:
                     return default_bounds[node.id]
-                elif node.id in frame.f_locals:
-                    return ast.Constant(frame.f_locals[node.id])
-                elif node.id in frame.f_globals:
-                    return ast.Constant(frame.f_globals[node.id])
+                elif node.id in f_locals:
+                    value = f_locals[node.id]
+                elif node.id in f_globals:
+                    value = f_globals[node.id]
                 elif node.id in vars(builtins):
                     return node
                 else:
                     raise ValueError(f"Variable '{node.id}' not found in frame locals or globals.")
+                return ast.Constant(value)
+            elif isinstance(node.ctx, ast.Store) and node.id not in bound_arg_names:
+                # This is a variable assignment, we need to add it to the bound arguments
+                bound_arg_names.add(node.id)
             return node
-    default_bounds = {
-        name.arg: Transformer().visit(value) for name, value in zip(lambda_node.args.args[-len(lambda_node.args.defaults):], lambda_node.args.defaults)
-    }
-    for k in default_bounds:
-        bound_arg_names.remove(k)
-    lambda_node = Transformer().visit(lambda_node)
-    # Remove arguments with defaults
-    lambda_node.args = ast.arguments(
-        args=[arg for arg in lambda_node.args.args if arg.arg in bound_arg_names],
-        kwargs={},
-        posonlyargs=[],
-        kwonlyargs=[],
-        kw_defaults=[],
-        defaults=[],
-    )
+    if isinstance(node_ast, ast.Lambda):
+        default_bounds = {
+            name.arg: Transformer().visit(value) for name, value in zip(node_ast.args.args[-len(node_ast.args.defaults):], node_ast.args.defaults)
+        }
+        for k in default_bounds:
+            bound_arg_names.remove(k)
+    node_ast = Transformer().visit(node_ast)
+    if isinstance(node_ast, ast.Lambda):
+        # Remove arguments with defaults
+        node_ast.args = ast.arguments(
+            args=[arg for arg in node_ast.args.args if arg.arg in bound_arg_names],
+            kwargs={},
+            posonlyargs=[],
+            kwonlyargs=[],
+            kw_defaults=[],
+            defaults=[],
+        )
+    if not isinstance(node_ast, ast.Lambda):
+        body = []
+        for _, func_ast in functions.items():
+            body.append(func_ast)
+        body.extend(node_ast.body)
+        node_ast.body = body
+    return node_ast
+
+
+def _get_ast_lambda(idx=0):
+    # First we get the calling frame to inspect the function signature
+    import inspect
+    from executing import Source
+    frame = inspect.currentframe().f_back.f_back
+    ast_node = Source.executing(frame).node
+    assert isinstance(ast_node, ast.Call), "Expected a function call"
+    lambda_node = ast_node.args[idx]
     # Now we have the getter 
     assert isinstance(lambda_node, ast.Lambda), "Expected a lambda function for the getter callback."
+    lambda_node = _ast_simplify_pure(lambda_node, frame.f_locals, frame.f_globals)
     return lambda_node
+
 
 def _getter_to_setter(getter_node):
     error = "Failed to invert callback for twoway binding. Please provide a setter callback."
@@ -357,7 +447,27 @@ def _try_invert_callback() -> Callable[[M, T], None]:
 
 class pure:
     def __init__(self, callback):
-        self.ast_node = _get_ast_lambda(0)
+        import inspect
+        from executing import Source
+        frame = inspect.currentframe().f_back
+        parent_frame = frame.f_back
+        ast_node = Source.executing(frame).node
+        if isinstance(ast_node, ast.FunctionDef):
+            ast_node = Source.executing(frame).node
+            # This is the case when pure is used as a decorator without parentheses
+            assert isinstance(ast_node.decorator_list[-1], ast.Name) and ast_node.decorator_list[-1].id == 'pure', "Expected pure decorator"
+            ast_node = copy.copy(ast_node)
+            ast_node.decorator_list = []
+            ast_node = _ast_simplify_pure(ast_node, frame.f_locals, frame.f_globals)
+        else:
+            parent_ast_node = Source.executing(parent_frame).node
+            if not isinstance(parent_ast_node, ast.Call):
+                raise ValueError("Expected a function call")
+            ast_node = parent_ast_node.args[0]
+            # Now we have the getter 
+            assert isinstance(ast_node, ast.Lambda), "Expected a lambda function for the getter callback."
+            ast_node = _ast_simplify_pure(ast_node, parent_frame.f_locals, parent_frame.f_globals)
+        self.ast_node = ast_node
         self.callback = callback
 
     def __call__(self, *args, **kwargs):
@@ -372,6 +482,9 @@ class bind(Generic[M, T]):
             getter_ast = _get_ast_lambda(0)
         self._getter = getter
         self.getter_ast = getter_ast
+        self.getter_dependencies = set()
+        if getter_ast is not None:
+            self.getter_dependencies = get_dependencies(getter_ast)
 
         if setter is True and setter_ast is None:
             setter_ast = _getter_to_setter(getter_ast)
@@ -417,6 +530,10 @@ class bind(Generic[M, T]):
         new_getter_ast = Transformer().visit(fn_ast)
         new_getter = _compile_lambda(new_getter_ast)
         return bind(getter=new_getter, getter_ast=new_getter_ast)
+
+    def has_changed(self, model, changes):
+        del model
+        return any(self.getter_dependencies.intersection(changes.keys()))
 
 
 Bindable = Union[T, 'bind[Any, T]']

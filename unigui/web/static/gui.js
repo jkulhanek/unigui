@@ -14,6 +14,98 @@ rangeInputs.forEach(input => {
 });
 
 
+function makeGLProxy(gl) {
+  const ctx = {
+    _stack: [],
+    _current: [],
+  };
+  window.gl = gl;
+  gl.glClear = gl.clear;
+  gl.glClearColor = gl.clearColor;
+
+  function identity() {
+    const m = new Float32Array(16);
+    m[0]=1; m[5]=1; m[10]=1; m[15]=1;
+    return m;
+  }
+
+  function clone(m) {
+    const c = new Float32Array(16);
+    c.set(m);
+    return c;
+  }
+
+  // function load(m) { this._current.set(m); }
+
+  function glLoadIdentity() { this._current = identity(); }
+  gl.glLoadIdentity = glLoadIdentity.bind(ctx);
+
+  function glPushMatrix() { this._stack.push(clone(this._current)); }
+  gl.glPushMatrix = glPushMatrix.bind(ctx);
+
+  function glPopMatrix() {
+    if (!this._stack.length) throw new Error('MatrixStack underflow');
+    this._current = this._stack.pop();
+  }
+  gl.glPopMatrix = glPopMatrix.bind(ctx);
+
+  function multiply(b) { // current = current * b
+    const a = this._current;
+    const out = new Float32Array(16);
+    for (let i=0;i<4;i++){
+      for (let j=0;j<4;j++){
+        out[i*4+j] =
+          a[i*4+0]*b[0*4+j] +
+          a[i*4+1]*b[1*4+j] +
+          a[i*4+2]*b[2*4+j] +
+          a[i*4+3]*b[3*4+j];
+      }
+    }
+    this._current = out;
+  }
+  multiply = multiply.bind(ctx);
+
+  function glTranslate(x,y,z) {
+    const t = identity();
+    t[12]=x; t[13]=y; t[14]=z;
+    multiply(t);
+  }
+  gl.glTranslate = glTranslate.bind(ctx);
+
+  function glScale(x,y,z) {
+    const s = identity();
+    s[0]=x; s[5]=y; s[10]=z;
+    multiply(s);
+  }
+  gl.glScale = glScale.bind(ctx);
+
+  function glRotate(angle, ax,ay,az) {
+    const len = Math.hypot(ax,ay,az) || 1;
+    ax/=len; ay/=len; az/=len;
+    const c=Math.cos(angle), s=Math.sin(angle), t=1-c;
+
+    const r = new Float32Array(16);
+    r[0]=t*ax*ax+c;   r[1]=t*ax*ay+s*az; r[2]=t*ax*az-s*ay; r[3]=0;
+    r[4]=t*ax*ay-s*az;r[5]=t*ay*ay+c;   r[6]=t*ay*az+s*ax; r[7]=0;
+    r[8]=t*ax*az+s*ay;r[9]=t*ay*az-s*ax;r[10]=t*az*az+c;   r[11]=0;
+    r[12]=0; r[13]=0; r[14]=0; r[15]=1;
+    multiply(r);
+  }
+  gl.glRotate = glRotate.bind(ctx);
+
+  gl.glEnable = gl.enable;
+  gl.glViewport = gl.viewport;
+  gl.glMatrixMode = gl.matrixMode;
+
+  gl.glEnableClientState = gl.enableClientState;
+  gl.glDisableClientState = gl.disableClientState;
+  gl.glVertexPointer = gl.vertexPointer;
+  gl.glColorPointer = gl.colorPointer;
+  gl.glDrawElements = gl.drawElements;
+  return gl;
+}
+
+
 const model = {
   _callbacks: [],
   onchange: function(callback) {
@@ -139,10 +231,24 @@ function setValue(gui, element, key, value, model, binding) {
     } else {
       element[key] = () => value(model);
     }
+  } else if (key === "render_Viewport3D") {
+    let state = element._renderState;
+    if (!state) {
+      const gl = element.getContext("webgl");
+      state = element._renderState = {};
+      state.renderFn = value;
+      state.ctx = {
+        gl: makeGLProxy(gl),
+        register_vbo: (name, dtype, data) => {
+        },
+        register_array: (name, dtype, data) => {
+        },
+      };
+    }
+    state.renderFn(model, state.ctx);
   } else if (key === "render") {
     const state = element._renderState || {};
     state.callback_id = value.callback_id;
-    console.log("rendering id", state.callback_id);
     element._renderState = state;
     async function render() {
       const currentTask = [...state.nextTask];

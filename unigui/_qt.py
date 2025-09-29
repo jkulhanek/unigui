@@ -1,3 +1,15 @@
+# Fix 3D
+from PyQt5.QtGui import QSurfaceFormat
+fmt = QSurfaceFormat()
+# fmt.setVersion(2, 1)
+fmt.setVersion(3, 3)
+# fmt.setProfile(QSurfaceFormat.CompatibilityProfile)
+fmt.setProfile(QSurfaceFormat.CompatibilityProfile)
+QSurfaceFormat.setDefaultFormat(fmt)
+
+
+from types import SimpleNamespace
+import numpy as np
 import sys
 from functools import partial
 import weakref
@@ -9,11 +21,11 @@ import sys
 from PyQt5 import QtWidgets
 from PyQt5.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QLineEdit, QHBoxLayout, QComboBox, QSlider, QCheckBox
 from PyQt5.QtWidgets import QFormLayout, QSizePolicy, QGroupBox
-from PyQt5 import QtCore, QtGui, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets, QtOpenGL
 from PyQt5.QtGui import QPixmap, QImage
 from PyQt5.QtCore import Qt
 from . import _components as components
-from ._viewmodel import bind, ViewModel, ViewModelProxy, computed_property, get_dependencies, IgnoreUpdate
+from ._viewmodel import bind, ViewModel, ViewModelProxy, computed_property, get_dependencies, IgnoreUpdate, pure
 from ._utils import make_async_throttled_dispatcher
 
 
@@ -384,6 +396,72 @@ class MatplotlibFigure(QtCustomComponent, QLabel):
             painter.end()
 
 
+
+class Viewport3D(QtCustomComponent, QtOpenGL.QGLWidget):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._ctx = SimpleNamespace()
+        self._ctx.size_changed = False
+        self._ctx.initialized = False
+        def _register_vbo(name, dtype, data):
+            from OpenGL.arrays import vbo
+            import numpy as np
+            vbo_obj = vbo.VBO(np.array(data, dtype=dtype))
+            setattr(self._ctx, name, vbo_obj)
+            vbo_obj.bind()
+            return vbo_obj
+        def _register_array(name, dtype, data):
+            import numpy as np
+            array = np.array(data, dtype=dtype)
+            setattr(self._ctx, name, array)
+            return array
+        self._ctx.register_vbo = _register_vbo
+        self._ctx.register_array = _register_array
+        weakself = weakref.ref(self)
+        render_binding = self._gui.render
+        def _model_onchange(model, changes):
+            self = weakself()
+            if not self: return
+            if not render_binding.has_changed(model, changes): return
+            self.repaint()
+        if isinstance(self._gui.render, bind):
+            self._attached_callbacks.append(self._model.onchange(_model_onchange))
+        self._render_fn_cache = (None, None)
+
+        myW = self
+        print ("Widget context valid: " + str(myW.context().isValid()))
+        print ("Widget format version: " + str(myW.format().majorVersion()))
+        print ("Widget context format version: " + str(myW.context().format().majorVersion()))
+
+
+
+
+
+
+    def initializeGL(self):
+        import OpenGL.GL as gl        # python wrapping of OpenGL
+        from OpenGL import GLU        # OpenGL Utility Library, extends OpenGL functionality
+
+        self._ctx.gl = gl
+        self._ctx.glu = GLU
+        self.qglClearColor(QtGui.QColor(0, 0, 0))
+        gl.glEnable(gl.GL_DEPTH_TEST)  # enable depth testing
+         
+    def resizeGL(self, width, height):
+        self._ctx.size = (width, height)
+        self._ctx.size_changed = True
+
+    def paintGL(self):
+        render_fn = _bind_evaluate(self._model, self._gui.render)
+        if render_fn:
+            if self._render_fn_cache[0] != render_fn.callback_id:
+                pure_fn = _compile_pure_function(render_fn)
+                self._render_fn_cache = (render_fn.callback_id, pure_fn)
+            self._render_fn_cache[1](self._model, self._ctx)
+        self._ctx.size_changed = False
+        self._ctx.initialized = True
+
+
 class Image(QtCustomComponent, QLabel):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -540,6 +618,7 @@ class PyQtGuiMain:
         components.MatplotlibFigure: MatplotlibFigure,
         components.Tabs: Tabs,
         components.Repeater: Repeater,
+        components.Viewport3D: Viewport3D,
     }
 
     @classmethod
@@ -563,7 +642,18 @@ class PyQtGuiMain:
         else:
             raise TypeError(f"Unsupported GUI type {type(gui)}")
 
+    def _fix_3D(self):
+        from PyQt5.QtGui import QSurfaceFormat
+        fmt = QSurfaceFormat()
+        # fmt.setVersion(2, 1)
+        fmt.setVersion(3, 3)
+        # fmt.setProfile(QSurfaceFormat.CompatibilityProfile)
+        print("HERE")
+        fmt.setProfile(QSurfaceFormat.ForwardCompatibilityProfile)
+        QSurfaceFormat.setDefaultFormat(fmt)
+
     def run(self):
+        self._fix_3D()
         app = QApplication(sys.argv)
         spec, model = self._spec, self._model
         widget = self.create_component(spec, model)
@@ -627,10 +717,10 @@ class CallbackProxy:
     def __hash__(self):
         return hash(self.callback_id)
 
-    def __init__(self, callback, queue=None, multiplexer=None):
+    def __init__(self, callback_id, callback, queue=None, multiplexer=None):
         self.multiplexer = multiplexer
         self.queue = queue
-        self.callback_id = id(callback)
+        self.callback_id = callback_id
         self.registry[self.callback_id] = callback
 
     def dispatch(self, args, kwargs, *, wrapper=None):
@@ -647,13 +737,39 @@ class CallbackProxy:
         self.dispatch(args, kwargs)
 
 
-def _replace_calls_with_proxies(changes):
+def _compile_pure_function(func):
+    import ast
+    ast_node = getattr(func, 'ast_node', None)
+    if ast_node is None:
+        raise ValueError("Function is not a pure function. Please use @pure decorator")
+    if isinstance(ast_node, ast.Lambda):
+        ast_node = ast.FunctionDef(
+            name="set",
+            args=ast_node.args,
+            body=[ast.Return(value=ast_node.body)],
+            decorator_list=[],
+        )
+    ast_node = ast.fix_missing_locations(ast_node)
+    custom_globals = {}
+    eval(compile(
+        ast.Module(body=[ast_node], type_ignores=[]),
+        filename="<ast>",
+        mode="exec",
+    ), custom_globals)
+    return custom_globals[ast_node.name]
+
+
+def _replace_calls_with_proxies(model, changes):
     # We build a proxy from the model template
     changes = changes.copy()
     for key, value in changes.items():
         if callable(value):
             # We assume a callback here
-            callback = CallbackProxy(value)
+            callback_id = id(value)
+            ast_node = getattr(value, 'ast_node', None)
+            value = partial(value, model)
+            callback = CallbackProxy(callback_id, value)
+            callback.ast_node = ast_node
             changes[key] = callback
     return changes
 
@@ -684,6 +800,7 @@ class PyQtGui(PyQtGuiMain):
         self._in_queue = None
         self._out_queue = None
         self._exit_condition = None
+        self._model = model
         model.onchange(self._on_model_change_local)
         self._disable_changes = None
 
@@ -694,7 +811,12 @@ class PyQtGui(PyQtGuiMain):
             for k, v in changes.items():
                 if callable(v):
                     # We assume this is a callback
-                    changes[k] = CallbackProxy(v)
+                    # TODO: handle this more robust!!
+                    callback_id = id(v)
+                    ast_node = getattr(v, 'ast_node', None)
+                    v = partial(v, self._model)
+                    changes[k] = CallbackProxy(callback_id, v)
+                    changes[k].ast_node = ast_node
             self._in_queue.put(changes)
 
     def _update_model_local(self, changes):
@@ -759,10 +881,19 @@ class PyQtGui(PyQtGuiMain):
                 v.multiplexer = reply_multiplexer
         model.update(initial_state)
         model.onchange(on_model_change)
+
+        # Fix OpenGL version
+        glFormat = QtOpenGL.QGLFormat()
+        glFormat.setVersion(4,1)
+        glFormat.setProfile(QtOpenGL.QGLFormat.CoreProfile)
+        glFormat.setSampleBuffers(True)
+        glFormat.setDefaultFormat(glFormat)
+
         app = QApplication(sys.argv)
         update_model_thread = MessagingThread(in_queue)
         update_model_thread.message_received.connect(update_model_remote)
         widget = cls.create_component(spec, model)
+
         widget.show()
         widget.resize(800, 600)
         def close(_=None):
@@ -770,6 +901,8 @@ class PyQtGui(PyQtGuiMain):
         widget.destroyed.connect(close)
         update_model_thread.start()
         app.exec()
+
+
 
     def _run_callback_thread_local(self):
         dispatcher = make_async_throttled_dispatcher()
@@ -833,7 +966,7 @@ class PyQtGui(PyQtGuiMain):
         self._in_queue = multiprocessing.Queue()
         self._out_queue = multiprocessing.Queue()
         self._reply_queue = multiprocessing.Queue()
-        args = (self._spec, _replace_calls_with_proxies(self._model.flatten()))
+        args = (self._spec, _replace_calls_with_proxies(self._model, self._model.flatten()))
         args = dill.dumps(args)
         self._process = multiprocessing.Process(target=self._run_app, args=(args, self._in_queue, self._out_queue, self._reply_queue))
         self._callback_thread = threading.Thread(target=self._run_callback_thread_local, daemon=True)
